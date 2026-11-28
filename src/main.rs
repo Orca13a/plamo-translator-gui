@@ -11,6 +11,10 @@ use llama_cpp_2::sampling::LlamaSampler;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
 
 // UIと推論スレッド間のメッセージ
@@ -34,6 +38,7 @@ enum WorkerResponse {
     ModelLoadError(PathBuf, String),
     TranslationChunk(String),
     Translated(String),
+    TranslationCancelled,
     Error(String),
 }
 
@@ -87,9 +92,11 @@ struct TranslatorApp {
     selected_model: Option<usize>,
     status: String,
     is_busy: bool,
+    is_translating: bool,
     tx_req: Sender<WorkerRequest>,
     rx_res: Receiver<WorkerResponse>,
     model_loaded: bool,
+    cancel_translation: Arc<AtomicBool>,
 }
 
 impl TranslatorApp {
@@ -107,6 +114,8 @@ impl TranslatorApp {
             .or_else(|| (!models.is_empty()).then_some(0));
         let (tx_req, rx_req) = mpsc::channel::<WorkerRequest>();
         let (tx_res, rx_res) = mpsc::channel::<WorkerResponse>();
+        let cancel_translation = Arc::new(AtomicBool::new(false));
+        let worker_cancel_translation = Arc::clone(&cancel_translation);
 
         // 推論用のバックグラウンドスレッドを起動
         thread::spawn(move || {
@@ -155,9 +164,13 @@ impl TranslatorApp {
                             is_polite,
                             direction,
                             &tx_res,
+                            &worker_cancel_translation,
                         ) {
-                            Ok(result) => {
+                            Ok(Some(result)) => {
                                 let _ = tx_res.send(WorkerResponse::Translated(result));
+                            }
+                            Ok(None) => {
+                                let _ = tx_res.send(WorkerResponse::TranslationCancelled);
                             }
                             Err(e) => {
                                 let _ =
@@ -187,9 +200,11 @@ impl TranslatorApp {
             selected_model,
             status,
             is_busy,
+            is_translating: false,
             tx_req,
             rx_res,
             model_loaded: false,
+            cancel_translation,
         }
     }
 
@@ -199,6 +214,8 @@ impl TranslatorApp {
         }
 
         self.is_busy = true;
+        self.is_translating = true;
+        self.cancel_translation.store(false, Ordering::SeqCst);
         self.output_text.clear();
         self.status = "翻訳中...".to_owned();
         if self
@@ -211,8 +228,20 @@ impl TranslatorApp {
             .is_err()
         {
             self.is_busy = false;
+            self.is_translating = false;
             self.status = "推論スレッドとの通信に失敗しました".to_owned();
         }
+    }
+
+    fn stop_translation(&mut self) {
+        if !self.is_translating {
+            return;
+        }
+
+        self.cancel_translation.store(true, Ordering::SeqCst);
+        self.is_busy = true;
+        self.is_translating = false;
+        self.status = "翻訳を停止しました".to_owned();
     }
 
     fn select_model(&mut self, index: usize) {
@@ -238,9 +267,10 @@ impl TranslatorApp {
 impl eframe::App for TranslatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let ime_commit_enter = ctx.input(|input| {
-            let has_ime_commit = input.events.iter().any(|event| {
-                matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_)))
-            });
+            let has_ime_commit = input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_))));
             let has_plain_enter = input.events.iter().any(|event| {
                 matches!(
                     event,
@@ -271,6 +301,7 @@ impl eframe::App for TranslatorApp {
             match res {
                 WorkerResponse::ModelLoaded(path) => {
                     self.is_busy = false;
+                    self.is_translating = false;
                     self.model_loaded = true;
                     self.status = format!(
                         "準備完了: {} (CPUモード)",
@@ -279,6 +310,7 @@ impl eframe::App for TranslatorApp {
                 }
                 WorkerResponse::ModelLoadError(path, err) => {
                     self.is_busy = false;
+                    self.is_translating = false;
                     self.model_loaded = false;
                     self.status = format!(
                         "モデル読込失敗 ({}): {err}",
@@ -286,15 +318,24 @@ impl eframe::App for TranslatorApp {
                     );
                 }
                 WorkerResponse::TranslationChunk(chunk) => {
-                    self.output_text.push_str(&chunk);
+                    if self.is_translating {
+                        self.output_text.push_str(&chunk);
+                    }
                 }
                 WorkerResponse::Translated(text) => {
                     self.is_busy = false;
+                    self.is_translating = false;
                     self.output_text = text;
                     self.status = "翻訳完了".to_owned();
                 }
+                WorkerResponse::TranslationCancelled => {
+                    self.is_busy = false;
+                    self.is_translating = false;
+                    self.status = "翻訳を停止しました".to_owned();
+                }
                 WorkerResponse::Error(err) => {
                     self.is_busy = false;
+                    self.is_translating = false;
                     self.status = err;
                 }
             }
@@ -352,11 +393,17 @@ impl eframe::App for TranslatorApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn = ui.add_enabled(
+                    if ui
+                        .add_enabled(self.is_translating, egui::Button::new("  停止  "))
+                        .clicked()
+                    {
+                        self.stop_translation();
+                    }
+                    let translate_btn = ui.add_enabled(
                         !self.is_busy && self.model_loaded,
                         egui::Button::new("  翻訳する  "),
                     );
-                    if btn.clicked() {
+                    if translate_btn.clicked() {
                         self.start_translation();
                     }
                 });
@@ -451,7 +498,8 @@ fn run_translation(
     is_polite: bool,
     direction: TranslationDirection,
     tx_res: &Sender<WorkerResponse>,
-) -> Result<String> {
+    cancel_translation: &AtomicBool,
+) -> Result<Option<String>> {
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(2048))
         .with_n_threads(4); // CPUの物理コア数に合わせて調整可能
@@ -490,6 +538,9 @@ fn run_translation(
     }
 
     ctx.decode(&mut batch)?;
+    if cancel_translation.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
 
     let mut sampler = LlamaSampler::greedy(); // temperature=0 相当
     let mut output_bytes = Vec::new();
@@ -497,6 +548,10 @@ fn run_translation(
     let mut cur_pos = batch.n_tokens();
 
     for _ in 0..1024 {
+        if cancel_translation.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
         let token = sampler.sample(&ctx, batch.n_tokens() - 1);
         sampler.accept(token);
 
@@ -509,10 +564,7 @@ fn run_translation(
 
         // 次のPFMLタグが出力されたら停止
         if let Ok(current_str) = std::str::from_utf8(&output_bytes) {
-            let visible = current_str
-                .split("<|plamo:tag|>")
-                .next()
-                .unwrap_or("");
+            let visible = current_str.split("<|plamo:tag|>").next().unwrap_or("");
             if visible.len() > streamed_len {
                 let chunk = visible[streamed_len..].to_owned();
                 streamed_len = visible.len();
@@ -540,5 +592,9 @@ fn run_translation(
         .trim()
         .to_owned();
 
-    Ok(result)
+    if cancel_translation.load(Ordering::SeqCst) {
+        Ok(None)
+    } else {
+        Ok(Some(result))
+    }
 }
