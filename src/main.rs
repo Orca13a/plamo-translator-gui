@@ -386,6 +386,22 @@ impl eframe::App for TranslatorApp {
                     "日本語 → 英語",
                 );
 
+                if ui
+                    .add_enabled(!self.is_busy, egui::Button::new("⇄"))
+                    .clicked()
+                {
+                    std::mem::swap(&mut self.input_text, &mut self.output_text);
+                    self.direction = match self.direction {
+                        TranslationDirection::EnglishToJapanese => {
+                            TranslationDirection::JapaneseToEnglish
+                        }
+                        TranslationDirection::JapaneseToEnglish => {
+                            TranslationDirection::EnglishToJapanese
+                        }
+                    };
+                    self.status = "原文と訳文を入れ替えました".to_owned();
+                }
+
                 if self.direction == TranslationDirection::EnglishToJapanese {
                     ui.label("文体:");
                     ui.radio_value(&mut self.is_polite, true, "です・ます調（敬体）");
