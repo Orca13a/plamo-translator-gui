@@ -19,17 +19,80 @@ use std::thread;
 
 // UIと推論スレッド間のメッセージ
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TranslationDirection {
-    EnglishToJapanese,
-    JapaneseToEnglish,
+struct TranslationLanguage {
+    code: &'static str,
+    name: &'static str,
 }
+
+impl TranslationLanguage {
+    const fn new(code: &'static str, name: &'static str) -> Self {
+        Self { code, name }
+    }
+}
+
+const AUTO_LANGUAGE: TranslationLanguage = TranslationLanguage::new("auto", "自動判定");
+const LANGUAGES: &[TranslationLanguage] = &[
+    TranslationLanguage::new("ja", "日本語"),
+    TranslationLanguage::new("en", "英語"),
+    TranslationLanguage::new("zh-hans", "中国語（簡体）"),
+    TranslationLanguage::new("zh-hant", "中国語（繁体）"),
+    TranslationLanguage::new("ko", "韓国語"),
+    TranslationLanguage::new("ar", "アラビア語"),
+    TranslationLanguage::new("az", "アゼルバイジャン語"),
+    TranslationLanguage::new("be", "ベラルーシ語"),
+    TranslationLanguage::new("bg", "ブルガリア語"),
+    TranslationLanguage::new("bn", "ベンガル語"),
+    TranslationLanguage::new("ca", "カタルーニャ語"),
+    TranslationLanguage::new("ceb", "セブアノ語"),
+    TranslationLanguage::new("de", "ドイツ語"),
+    TranslationLanguage::new("es", "スペイン語"),
+    TranslationLanguage::new("et", "エストニア語"),
+    TranslationLanguage::new("eu", "バスク語"),
+    TranslationLanguage::new("fa", "ペルシア語"),
+    TranslationLanguage::new("fr", "フランス語"),
+    TranslationLanguage::new("gu", "グジャラート語"),
+    TranslationLanguage::new("he", "ヘブライ語"),
+    TranslationLanguage::new("hi", "ヒンディー語"),
+    TranslationLanguage::new("hr", "クロアチア語"),
+    TranslationLanguage::new("hu", "ハンガリー語"),
+    TranslationLanguage::new("hy", "アルメニア語"),
+    TranslationLanguage::new("id", "インドネシア語"),
+    TranslationLanguage::new("it", "イタリア語"),
+    TranslationLanguage::new("jv", "ジャワ語"),
+    TranslationLanguage::new("ka", "ジョージア語"),
+    TranslationLanguage::new("kk", "カザク語"),
+    TranslationLanguage::new("km", "クメール語"),
+    TranslationLanguage::new("lt", "リトアニア語"),
+    TranslationLanguage::new("lv", "ラトビア語"),
+    TranslationLanguage::new("ml", "マラヤーラム語"),
+    TranslationLanguage::new("mr", "マラーティー語"),
+    TranslationLanguage::new("ms", "マレー語"),
+    TranslationLanguage::new("my", "ミャンマー語"),
+    TranslationLanguage::new("ne", "ネパール語"),
+    TranslationLanguage::new("nl", "オランダ語"),
+    TranslationLanguage::new("pa", "パンジャブ語"),
+    TranslationLanguage::new("pl", "ポーランド語"),
+    TranslationLanguage::new("ru", "ロシア語"),
+    TranslationLanguage::new("si", "シンハラ語"),
+    TranslationLanguage::new("sk", "スロバキア語"),
+    TranslationLanguage::new("sl", "スロベニア語"),
+    TranslationLanguage::new("sr", "セルビア語"),
+    TranslationLanguage::new("sw", "スワヒリ語"),
+    TranslationLanguage::new("ta", "タミル語"),
+    TranslationLanguage::new("te", "テルグ語"),
+    TranslationLanguage::new("th", "タイ語"),
+    TranslationLanguage::new("tl", "タガログ語"),
+    TranslationLanguage::new("ur", "ウルドゥー語"),
+    TranslationLanguage::new("uz", "ウズベク語"),
+    TranslationLanguage::new("vi", "ベトナム語"),
+];
 
 enum WorkerRequest {
     LoadModel(PathBuf),
     Translate {
         text: String,
         is_polite: bool,
-        direction: TranslationDirection,
+        target_language: TranslationLanguage,
     },
 }
 
@@ -55,39 +118,143 @@ fn main() -> eframe::Result<()> {
         "PLaMo 3 Translate",
         options,
         Box::new(|cc| {
-            setup_japanese_font(&cc.egui_ctx);
+            setup_language_fonts(&cc.egui_ctx);
             Ok(Box::new(TranslatorApp::new()))
         }),
     )
 }
 
-// Windows標準の「メイリオ」を読み込んで日本語表示に対応
-fn setup_japanese_font(ctx: &egui::Context) {
+// 翻訳ウィンドウ専用に使うフォントを登録する
+fn setup_language_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Ok(font_data) = std::fs::read("C:\\Windows\\Fonts\\meiryo.ttc") {
-        fonts.font_data.insert(
-            "meiryo".to_owned(),
-            egui::FontData::from_owned(font_data).into(),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "meiryo".to_owned());
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .insert(0, "meiryo".to_owned());
-        ctx.set_fonts(fonts);
+    let all_candidates = [
+        "meiryo.ttc",
+        "YuGothM.ttc",
+        "msgothic.ttc",
+        "msyh.ttc",
+        "msjh.ttc",
+        "msjhbd.ttc",
+        "simsun.ttc",
+        "malgun.ttf",
+        "gulim.ttc",
+        "batang.ttc",
+        "segoeui.ttf",
+        "arial.ttf",
+        "tahoma.ttf",
+        "Nirmala.ttf",
+        "NirmalaB.ttf",
+        "NirmalaS.ttf",
+        "LeelawUI.ttf",
+        "LeelawadeeUI.ttf",
+    ];
+
+    let mut loaded_font_names = Vec::new();
+    for (index, file_name) in all_candidates.iter().enumerate() {
+        let path = format!("C:\\Windows\\Fonts\\{file_name}");
+        if let Ok(font_data) = std::fs::read(path) {
+            let font_name = format!("language-font-{index}");
+            fonts.font_data.insert(
+                font_name.clone(),
+                egui::FontData::from_owned(font_data).into(),
+            );
+            loaded_font_names.push(((*file_name).to_owned(), font_name));
+        }
     }
+
+    if loaded_font_names.is_empty() {
+        return;
+    }
+
+    let default_fonts = ["meiryo.ttc", "segoeui.ttf", "arial.ttf"]
+        .iter()
+        .filter_map(|file_name| {
+            loaded_font_names
+                .iter()
+                .find(|(loaded_name, _)| loaded_name == file_name)
+                .map(|(_, font_name)| font_name.clone())
+        })
+        .collect::<Vec<_>>();
+    if let Some(font_name) = default_fonts.first() {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, font_name.clone());
+        }
+    }
+
+    let families = [
+        (
+            "language-ja",
+            &["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc", "segoeui.ttf"][..],
+        ),
+        (
+            "language-zh",
+            &[
+                "msyh.ttc",
+                "msjh.ttc",
+                "msjhbd.ttc",
+                "simsun.ttc",
+                "meiryo.ttc",
+            ][..],
+        ),
+        (
+            "language-ko",
+            &["malgun.ttf", "gulim.ttc", "batang.ttc", "meiryo.ttc"][..],
+        ),
+        (
+            "language-arabic",
+            &["segoeui.ttf", "arial.ttf", "tahoma.ttf", "meiryo.ttc"][..],
+        ),
+        (
+            "language-indic",
+            &["Nirmala.ttf", "NirmalaB.ttf", "NirmalaS.ttf", "segoeui.ttf"][..],
+        ),
+        (
+            "language-thai",
+            &[
+                "LeelawUI.ttf",
+                "LeelawadeeUI.ttf",
+                "segoeui.ttf",
+                "tahoma.ttf",
+            ][..],
+        ),
+        (
+            "language-cyrillic",
+            &["segoeui.ttf", "arial.ttf", "meiryo.ttc"][..],
+        ),
+        (
+            "language-default",
+            &["segoeui.ttf", "arial.ttf", "meiryo.ttc", "YuGothM.ttc"][..],
+        ),
+    ];
+
+    for (family_name, candidates) in families {
+        let font_names = candidates
+            .iter()
+            .filter_map(|file_name| {
+                loaded_font_names
+                    .iter()
+                    .find(|(loaded_name, _)| loaded_name == file_name)
+                    .map(|(_, font_name)| font_name.clone())
+            })
+            .collect::<Vec<_>>();
+        if !font_names.is_empty() {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(family_name.into()), font_names);
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 struct TranslatorApp {
     input_text: String,
     output_text: String,
     is_polite: bool,
-    direction: TranslationDirection,
+    source_language: TranslationLanguage,
+    target_language: TranslationLanguage,
     models: Vec<PathBuf>,
     selected_model: Option<usize>,
     status: String,
@@ -149,7 +316,7 @@ impl TranslatorApp {
                     WorkerRequest::Translate {
                         text,
                         is_polite,
-                        direction,
+                        target_language,
                     } => {
                         let Some(model) = model.as_ref() else {
                             let _ = tx_res.send(WorkerResponse::Error(
@@ -162,7 +329,7 @@ impl TranslatorApp {
                             model,
                             &text,
                             is_polite,
-                            direction,
+                            target_language,
                             &tx_res,
                             &worker_cancel_translation,
                         ) {
@@ -195,7 +362,8 @@ impl TranslatorApp {
             input_text: String::new(),
             output_text: String::new(),
             is_polite: true,
-            direction: TranslationDirection::EnglishToJapanese,
+            source_language: AUTO_LANGUAGE,
+            target_language: LANGUAGES[0],
             models,
             selected_model,
             status,
@@ -223,7 +391,7 @@ impl TranslatorApp {
             .send(WorkerRequest::Translate {
                 text: self.input_text.clone(),
                 is_polite: self.is_polite,
-                direction: self.direction,
+                target_language: self.target_language,
             })
             .is_err()
         {
@@ -374,35 +542,57 @@ impl eframe::App for TranslatorApp {
 
             // 翻訳オプション
             ui.horizontal(|ui| {
-                ui.label("翻訳方向:");
-                ui.radio_value(
-                    &mut self.direction,
-                    TranslationDirection::EnglishToJapanese,
-                    "英語 → 日本語",
-                );
-                ui.radio_value(
-                    &mut self.direction,
-                    TranslationDirection::JapaneseToEnglish,
-                    "日本語 → 英語",
-                );
+                ui.label("入力:");
+                ui.add_enabled_ui(!self.is_busy, |ui| {
+                    egui::ComboBox::from_id_salt("source_language")
+                        .selected_text(self.source_language.name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.source_language,
+                                AUTO_LANGUAGE,
+                                AUTO_LANGUAGE.name,
+                            );
+                            for language in LANGUAGES {
+                                ui.selectable_value(
+                                    &mut self.source_language,
+                                    *language,
+                                    language.name,
+                                );
+                            }
+                        });
+                });
 
                 if ui
                     .add_enabled(!self.is_busy, egui::Button::new("⇄"))
                     .clicked()
                 {
-                    std::mem::swap(&mut self.input_text, &mut self.output_text);
-                    self.direction = match self.direction {
-                        TranslationDirection::EnglishToJapanese => {
-                            TranslationDirection::JapaneseToEnglish
-                        }
-                        TranslationDirection::JapaneseToEnglish => {
-                            TranslationDirection::EnglishToJapanese
-                        }
+                    let old_source = if self.source_language == AUTO_LANGUAGE {
+                        detect_language(&self.input_text)
+                    } else {
+                        self.source_language
                     };
+                    std::mem::swap(&mut self.input_text, &mut self.output_text);
+                    self.source_language = self.target_language;
+                    self.target_language = old_source;
                     self.status = "原文と訳文を入れ替えました".to_owned();
                 }
 
-                if self.direction == TranslationDirection::EnglishToJapanese {
+                ui.label("出力:");
+                ui.add_enabled_ui(!self.is_busy, |ui| {
+                    egui::ComboBox::from_id_salt("target_language")
+                        .selected_text(self.target_language.name)
+                        .show_ui(ui, |ui| {
+                            for language in LANGUAGES {
+                                ui.selectable_value(
+                                    &mut self.target_language,
+                                    *language,
+                                    language.name,
+                                );
+                            }
+                        });
+                });
+
+                if self.target_language.code == "ja" {
                     ui.label("文体:");
                     ui.radio_value(&mut self.is_polite, true, "です・ます調（敬体）");
                     ui.radio_value(&mut self.is_polite, false, "だ・である調（常体）");
@@ -429,26 +619,30 @@ impl eframe::App for TranslatorApp {
 
             // 入力・出力エリア（左右2分割）
             ui.columns(2, |columns| {
-                let (input_label, output_label, hint) =
-                    if self.direction == TranslationDirection::EnglishToJapanese {
-                        (
-                            "英語 (原文):",
-                            "日本語 (訳文):",
-                            "Enter English text here...",
-                        )
-                    } else {
-                        ("日本語 (原文):", "英語 (訳文):", "日本語の文章を入力...")
-                    };
+                let input_label = format!("{} (原文):", self.source_language.name);
+                let output_label = format!("{} (訳文):", self.target_language.name);
+                let hint = "原文を入力...";
 
                 columns[0].label(input_label);
                 let input_height = (columns[0].available_height()).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("input_scroll")
                     .show(&mut columns[0], |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), input_height],
-                            egui::TextEdit::multiline(&mut self.input_text).hint_text(hint),
-                        );
+                        let source_code = if self.source_language == AUTO_LANGUAGE {
+                            detect_language(&self.input_text).code
+                        } else {
+                            self.source_language.code
+                        };
+                        ui.scope(|ui| {
+                            ui.style_mut().override_font_id = Some(egui::FontId::new(
+                                14.0,
+                                translation_font_family(source_code),
+                            ));
+                            ui.add_sized(
+                                [ui.available_width(), input_height],
+                                egui::TextEdit::multiline(&mut self.input_text).hint_text(hint),
+                            );
+                        });
                     });
 
                 columns[1].horizontal(|ui| {
@@ -464,10 +658,16 @@ impl eframe::App for TranslatorApp {
                     .stick_to_bottom(self.is_translating)
                     .show(&mut columns[1], |ui| {
                         let mut output_text = self.output_text.as_str();
-                        ui.add_sized(
-                            [ui.available_width(), output_height],
-                            egui::TextEdit::multiline(&mut output_text),
-                        );
+                        ui.scope(|ui| {
+                            ui.style_mut().override_font_id = Some(egui::FontId::new(
+                                14.0,
+                                translation_font_family(self.target_language.code),
+                            ));
+                            ui.add_sized(
+                                [ui.available_width(), output_height],
+                                egui::TextEdit::multiline(&mut output_text),
+                            );
+                        });
                     });
             });
         });
@@ -477,6 +677,47 @@ impl eframe::App for TranslatorApp {
             ctx.request_repaint();
         }
     }
+}
+
+fn translation_font_family(language_code: &str) -> egui::FontFamily {
+    let family_name = match language_code {
+        "ja" => "language-ja",
+        "zh-hans" | "zh-hant" => "language-zh",
+        "ko" => "language-ko",
+        "ar" | "fa" | "he" | "ur" => "language-arabic",
+        "hi" | "gu" | "pa" | "bn" | "mr" | "ne" | "si" | "ta" | "te" | "ml" => "language-indic",
+        "th" => "language-thai",
+        "ru" | "be" | "bg" | "sr" | "hr" | "sl" | "sk" | "pl" => "language-cyrillic",
+        _ => "language-default",
+    };
+    egui::FontFamily::Name(family_name.into())
+}
+
+fn detect_language(text: &str) -> TranslationLanguage {
+    if text
+        .chars()
+        .any(|ch| ('\u{3040}' <= ch && ch <= '\u{30ff}') || ('\u{31f0}' <= ch && ch <= '\u{31ff}'))
+    {
+        return find_language("ja");
+    }
+    if text.chars().any(|ch| '\u{ac00}' <= ch && ch <= '\u{d7a3}') {
+        return find_language("ko");
+    }
+    if text.chars().any(|ch| '\u{0400}' <= ch && ch <= '\u{04ff}') {
+        return find_language("ru");
+    }
+    if text.chars().any(|ch| '\u{4e00}' <= ch && ch <= '\u{9fff}') {
+        return find_language("zh-hans");
+    }
+    find_language("en")
+}
+
+fn find_language(code: &'static str) -> TranslationLanguage {
+    LANGUAGES
+        .iter()
+        .find(|language| language.code == code)
+        .copied()
+        .unwrap_or(LANGUAGES[1])
 }
 
 fn discover_models() -> Result<Vec<PathBuf>> {
@@ -513,7 +754,7 @@ fn run_translation(
     model: &LlamaModel,
     text: &str,
     is_polite: bool,
-    direction: TranslationDirection,
+    target_language: TranslationLanguage,
     tx_res: &Sender<WorkerResponse>,
     cancel_translation: &AtomicBool,
 ) -> Result<Option<String>> {
@@ -530,7 +771,7 @@ fn run_translation(
                 model,
                 &chunk,
                 is_polite,
-                direction,
+                target_language,
                 tx_res,
                 cancel_translation,
             )? {
@@ -547,7 +788,7 @@ fn run_translation(
         model,
         text,
         is_polite,
-        direction,
+        target_language,
         tx_res,
         cancel_translation,
     )
@@ -617,7 +858,7 @@ fn run_translation_chunk(
     model: &LlamaModel,
     text: &str,
     is_polite: bool,
-    direction: TranslationDirection,
+    target_language: TranslationLanguage,
     tx_res: &Sender<WorkerResponse>,
     cancel_translation: &AtomicBool,
 ) -> Result<Option<String>> {
@@ -632,24 +873,25 @@ fn run_translation_chunk(
         .new_context(backend, ctx_params)
         .context("Context作成失敗")?;
 
-    let prompt = match direction {
-        TranslationDirection::EnglishToJapanese => {
-            let form_tag = if is_polite { "polite" } else { "plain" };
-            format!(
-                "<|plamo:tag|>dataset<|plamo:msg|>translation\
-                 <|plamo:tag|>input<|plamo:msg|>{}\
-                 <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja\
-                 <|plamo:key|>form<|plamo:val|>{}<|plamo:msg|>",
-                text.trim(),
-                form_tag
-            )
-        }
-        TranslationDirection::JapaneseToEnglish => format!(
+    let prompt = if target_language.code == "ja" {
+        let form_tag = if is_polite { "polite" } else { "plain" };
+        format!(
             "<|plamo:tag|>dataset<|plamo:msg|>translation\
              <|plamo:tag|>input<|plamo:msg|>{}\
-             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>",
-            text.trim()
-        ),
+             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{}\
+             <|plamo:key|>form<|plamo:val|>{}<|plamo:msg|>",
+            text.trim(),
+            target_language.code,
+            form_tag
+        )
+    } else {
+        format!(
+            "<|plamo:tag|>dataset<|plamo:msg|>translation\
+             <|plamo:tag|>input<|plamo:msg|>{}\
+             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{}<|plamo:msg|>",
+            text.trim(),
+            target_language.code
+        )
     };
 
     let vocab = model.vocab();
