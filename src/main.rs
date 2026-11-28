@@ -654,8 +654,8 @@ impl eframe::App for TranslatorApp {
 
                 if self.target_language.code == "ja" {
                     ui.label("文体:");
-                    ui.radio_value(&mut self.is_polite, true, "です・ます調（敬体）");
-                    ui.radio_value(&mut self.is_polite, false, "だ・である調（常体）");
+                    ui.radio_value(&mut self.is_polite, true, "敬体");
+                    ui.radio_value(&mut self.is_polite, false, "常体");
                 }
             });
 
