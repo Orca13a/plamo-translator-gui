@@ -500,8 +500,115 @@ fn run_translation(
     tx_res: &Sender<WorkerResponse>,
     cancel_translation: &AtomicBool,
 ) -> Result<Option<String>> {
+    let chunks = split_translation_text(text);
+    if chunks.len() > 1 {
+        let mut translated_chunks = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if cancel_translation.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+
+            match run_translation_chunk(
+                backend,
+                model,
+                &chunk,
+                is_polite,
+                direction,
+                tx_res,
+                cancel_translation,
+            )? {
+                Some(result) => translated_chunks.push(result),
+                None => return Ok(None),
+            }
+        }
+
+        return Ok(Some(translated_chunks.join("\n")));
+    }
+
+    run_translation_chunk(
+        backend,
+        model,
+        text,
+        is_polite,
+        direction,
+        tx_res,
+        cancel_translation,
+    )
+}
+
+fn split_translation_text(text: &str) -> Vec<String> {
+    const MAX_CHARS: usize = 3000;
+
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let char_count = text.chars().count();
+    if char_count <= MAX_CHARS {
+        return vec![text.to_owned()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+    while remaining.chars().count() > MAX_CHARS {
+        let max_pos = char_boundary_at(remaining, MAX_CHARS);
+        let search_start = char_boundary_at(
+            remaining,
+            MAX_CHARS.saturating_sub(500).min(remaining.chars().count()),
+        );
+        let mut split_pos = max_pos;
+
+        for (pos, ch) in remaining.char_indices() {
+            if pos < search_start {
+                continue;
+            }
+            if pos >= max_pos {
+                break;
+            }
+            if matches!(ch, '\n' | '.' | '!' | '?' | '。' | '！' | '？') {
+                split_pos = pos + ch.len_utf8();
+            }
+        }
+
+        let (chunk, rest) = remaining.split_at(split_pos);
+        let chunk = chunk.trim();
+        if !chunk.is_empty() {
+            chunks.push(chunk.to_owned());
+        }
+        remaining = rest.trim_start();
+    }
+
+    if !remaining.is_empty() {
+        chunks.push(remaining.trim().to_owned());
+    }
+    chunks
+}
+
+fn char_boundary_at(text: &str, char_index: usize) -> usize {
+    if char_index == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map(|(pos, _)| pos)
+        .unwrap_or(text.len())
+}
+
+fn run_translation_chunk(
+    backend: &LlamaBackend,
+    model: &LlamaModel,
+    text: &str,
+    is_polite: bool,
+    direction: TranslationDirection,
+    tx_res: &Sender<WorkerResponse>,
+    cancel_translation: &AtomicBool,
+) -> Result<Option<String>> {
+    const CONTEXT_SIZE: u32 = 8192;
+    const BATCH_SIZE: usize = 8192;
+
     let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(2048))
+        .with_n_ctx(NonZeroU32::new(CONTEXT_SIZE))
         .with_n_threads(4); // CPUの物理コア数に合わせて調整可能
 
     let mut ctx = model
@@ -530,7 +637,13 @@ fn run_translation(
 
     let vocab = model.vocab();
     let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
-    let mut batch = LlamaBatch::new(2048, 1);
+    if tokens.len().saturating_add(1024) >= CONTEXT_SIZE as usize {
+        anyhow::bail!(
+            "入力が長すぎます。入力と翻訳分を含めて約{}トークン未満にしてください",
+            CONTEXT_SIZE
+        );
+    }
+    let mut batch = LlamaBatch::new(BATCH_SIZE, 1);
 
     let last_index = tokens.len() - 1;
     for (i, token) in tokens.into_iter().enumerate() {
