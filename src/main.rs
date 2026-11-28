@@ -237,6 +237,29 @@ impl TranslatorApp {
 
 impl eframe::App for TranslatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let ime_commit_enter = ctx.input(|input| {
+            let has_ime_commit = input.events.iter().any(|event| {
+                matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_)))
+            });
+            let has_plain_enter = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none()
+                )
+            });
+            has_ime_commit && has_plain_enter
+        });
+        if ime_commit_enter {
+            ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+        }
+
         let ctrl_enter =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
         if ctrl_enter {
