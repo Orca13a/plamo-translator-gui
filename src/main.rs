@@ -609,6 +609,30 @@ impl TranslatorApp {
         }
     }
 
+    fn load_dropped_files(&mut self, files: &[egui::DroppedFile]) {
+        if files.len() != 1 {
+            self.status = "ファイルは1つずつドロップしてください".to_owned();
+            return;
+        }
+        let Some(path) = files[0].path.as_deref() else {
+            self.status = "ドロップしたファイルのパスを取得できません".to_owned();
+            return;
+        };
+
+        match read_text_file(path) {
+            Ok(text) => {
+                self.input_text = text;
+                self.output_text.clear();
+                self.pending_clipboard_translation = false;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.status = format!("原文をファイルから読み込みました: {name}");
+            }
+            Err(error) => {
+                self.status = format!("ファイルを原文として読み込めません: {error:#}");
+            }
+        }
+    }
+
     fn set_clipboard_monitoring(&mut self, enabled: bool) {
         if !enabled {
             self.clipboard_monitoring = false;
@@ -816,6 +840,11 @@ impl eframe::App for TranslatorApp {
             }
         }
 
+        let dropped_files = ctx.input(|input| input.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            self.load_dropped_files(&dropped_files);
+        }
+
         egui::TopBottomPanel::bottom("status_panel")
             .exact_height(28.0)
             .show(ctx, |ui| {
@@ -948,7 +977,7 @@ impl eframe::App for TranslatorApp {
             ui.columns(2, |columns| {
                 let input_label = format!("{} (原文):", self.source_language.name);
                 let output_label = format!("{} (訳文):", self.target_language.name);
-                let hint = "原文を入力...";
+                let hint = "原文を入力...（アプリウィンドウにテキストファイルをドロップ可）";
 
                 columns[0].label(input_label);
                 let input_height = (columns[0].available_height()).max(120.0);
@@ -1078,6 +1107,93 @@ fn language_from_code(code: &str) -> Option<TranslationLanguage> {
         .iter()
         .find(|language| language.code == code)
         .copied()
+}
+
+const MAX_TEXT_FILE_SIZE: u64 = 10 * 1024 * 1024;
+
+fn read_text_file(path: &Path) -> Result<String> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("ファイル情報を取得できません: {}", path.display()))?;
+    anyhow::ensure!(metadata.is_file(), "通常のファイルではありません");
+    anyhow::ensure!(
+        metadata.len() <= MAX_TEXT_FILE_SIZE,
+        "ファイルサイズが10 MiBを超えています"
+    );
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("ファイルを読み込めません: {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_TEXT_FILE_SIZE,
+        "ファイルサイズが10 MiBを超えています"
+    );
+    decode_text_bytes(&bytes)
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> Result<String> {
+    let text = if let Some(content) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8(content.to_vec()).context("UTF-8として読み取れません")?
+    } else if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        decode_utf32(&bytes[4..], false)?
+    } else if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        decode_utf32(&bytes[4..], true)?
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode_utf16(&bytes[2..], true)?
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        decode_utf16(&bytes[2..], false)?
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        text.to_owned()
+    } else {
+        let mut detector = chardetng::EncodingDetector::new();
+        detector.feed(bytes, true);
+        let encoding = detector.guess(None, true);
+        let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
+        anyhow::ensure!(
+            !had_errors,
+            "文字コードを判別できません（推定: {}）",
+            encoding.name()
+        );
+        text.into_owned()
+    };
+
+    anyhow::ensure!(
+        !text
+            .chars()
+            .any(|ch| ch == '\0' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))),
+        "テキストではない制御文字が含まれています"
+    );
+    Ok(text)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    anyhow::ensure!(bytes.len() % 2 == 0, "UTF-16データの長さが不正です");
+    let code_units = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let pair = [pair[0], pair[1]];
+            if little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        })
+        .collect::<Vec<_>>();
+    String::from_utf16(&code_units).context("UTF-16として読み取れません")
+}
+
+fn decode_utf32(bytes: &[u8], little_endian: bool) -> Result<String> {
+    anyhow::ensure!(bytes.len() % 4 == 0, "UTF-32データの長さが不正です");
+    let mut text = String::new();
+    for chunk in bytes.chunks_exact(4) {
+        let chunk = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let codepoint = if little_endian {
+            u32::from_le_bytes(chunk)
+        } else {
+            u32::from_be_bytes(chunk)
+        };
+        let character =
+            char::from_u32(codepoint).context("UTF-32として読み取れない文字が含まれています")?;
+        text.push(character);
+    }
+    Ok(text)
 }
 
 fn discover_models() -> Result<Vec<PathBuf>> {
@@ -1381,5 +1497,42 @@ mod tests {
         };
 
         assert_eq!(settings.window_position(), None);
+    }
+
+    #[test]
+    fn detects_and_decodes_text_encodings() {
+        assert_eq!(decode_text_bytes(b"\xEF\xBB\xBFhello").unwrap(), "hello");
+        assert_eq!(
+            decode_text_bytes(b"This text contains caf\xe9, encoded as Windows-1252.").unwrap(),
+            "This text contains café, encoded as Windows-1252."
+        );
+
+        let japanese = "これは文字コードの自動判別を確認するための日本語テキストです。".repeat(4);
+        let (shift_jis, _, had_errors) = encoding_rs::SHIFT_JIS.encode(&japanese);
+        assert!(!had_errors);
+        assert_eq!(decode_text_bytes(&shift_jis).unwrap(), japanese);
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for code_unit in "日本語".encode_utf16() {
+            utf16_le.extend_from_slice(&code_unit.to_le_bytes());
+            utf16_be.extend_from_slice(&code_unit.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16_le).unwrap(), "日本語");
+        assert_eq!(decode_text_bytes(&utf16_be).unwrap(), "日本語");
+
+        let mut utf32_le = vec![0xFF, 0xFE, 0x00, 0x00];
+        let mut utf32_be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for character in "日本語".chars() {
+            utf32_le.extend_from_slice(&(character as u32).to_le_bytes());
+            utf32_be.extend_from_slice(&(character as u32).to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf32_le).unwrap(), "日本語");
+        assert_eq!(decode_text_bytes(&utf32_be).unwrap(), "日本語");
+    }
+
+    #[test]
+    fn rejects_binary_control_characters() {
+        assert!(decode_text_bytes(b"hello\0world").is_err());
     }
 }
