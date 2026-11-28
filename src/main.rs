@@ -103,7 +103,8 @@ enum WorkerRequest {
 enum WorkerResponse {
     ModelLoaded(PathBuf),
     ModelLoadError(PathBuf, String),
-    TranslationChunk(String),
+    TranslationChunk { text: String, generated_tokens: u64 },
+    TranslationProgress(usize),
     Translated(String),
     TranslationCancelled,
     Error(String),
@@ -367,6 +368,10 @@ struct TranslatorApp {
     last_clipboard_text: Option<String>,
     ignored_clipboard_text: Option<String>,
     pending_clipboard_translation: bool,
+    translation_started_at: Option<Instant>,
+    generated_tokens: u64,
+    processed_chars: usize,
+    total_chars: usize,
     settings: AppSettings,
     settings_path: Option<PathBuf>,
     settings_error: Option<String>,
@@ -538,6 +543,10 @@ impl TranslatorApp {
             last_clipboard_text: None,
             ignored_clipboard_text: None,
             pending_clipboard_translation: false,
+            translation_started_at: None,
+            generated_tokens: 0,
+            processed_chars: 0,
+            total_chars: 0,
             settings,
             settings_path,
             settings_error,
@@ -705,6 +714,10 @@ impl TranslatorApp {
         self.is_translating = true;
         self.cancel_translation.store(false, Ordering::SeqCst);
         self.output_text.clear();
+        self.translation_started_at = Some(Instant::now());
+        self.generated_tokens = 0;
+        self.processed_chars = 0;
+        self.total_chars = self.input_text.chars().count();
         self.status = "翻訳中...".to_owned();
         if self
             .tx_req
@@ -717,6 +730,7 @@ impl TranslatorApp {
         {
             self.is_busy = false;
             self.is_translating = false;
+            self.translation_started_at = None;
             self.status = "推論スレッドとの通信に失敗しました".to_owned();
         }
     }
@@ -816,15 +830,25 @@ impl eframe::App for TranslatorApp {
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
                 }
-                WorkerResponse::TranslationChunk(chunk) => {
+                WorkerResponse::TranslationChunk {
+                    text,
+                    generated_tokens,
+                } => {
                     if self.is_translating {
-                        self.output_text.push_str(&chunk);
+                        self.output_text.push_str(&text);
+                        self.generated_tokens += generated_tokens;
+                    }
+                }
+                WorkerResponse::TranslationProgress(processed_chars) => {
+                    if self.is_translating {
+                        self.processed_chars = processed_chars.min(self.total_chars);
                     }
                 }
                 WorkerResponse::Translated(text) => {
                     self.is_busy = false;
                     self.is_translating = false;
                     self.output_text = text;
+                    self.processed_chars = self.total_chars;
                     self.status = "翻訳完了".to_owned();
                 }
                 WorkerResponse::TranslationCancelled => {
@@ -848,7 +872,22 @@ impl eframe::App for TranslatorApp {
         egui::TopBottomPanel::bottom("status_panel")
             .exact_height(28.0)
             .show(ctx, |ui| {
-                ui.label(format!("ステータス: {}", self.status));
+                let status = if self.is_translating {
+                    let elapsed_seconds = self
+                        .translation_started_at
+                        .map(|started_at| started_at.elapsed().as_secs_f64())
+                        .unwrap_or_default()
+                        .max(0.001);
+                    format!(
+                        "翻訳中... 生成速度: {:.1} tok/s 文字数: {}文字/{}文字",
+                        self.generated_tokens as f64 / elapsed_seconds,
+                        self.processed_chars,
+                        self.total_chars
+                    )
+                } else {
+                    self.status.clone()
+                };
+                ui.label(format!("ステータス: {status}"));
             });
 
         egui::TopBottomPanel::bottom("action_panel")
@@ -1237,6 +1276,8 @@ fn run_translation(
     let chunks = split_translation_text(text);
     if chunks.len() > 1 {
         let mut translated_chunks = Vec::with_capacity(chunks.len());
+        let total_chars = text.chars().count();
+        let mut processed_chars: usize = 0;
         for chunk in chunks {
             if cancel_translation.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -1251,7 +1292,13 @@ fn run_translation(
                 tx_res,
                 cancel_translation,
             )? {
-                Some(result) => translated_chunks.push(result),
+                Some(result) => {
+                    translated_chunks.push(result);
+                    processed_chars = processed_chars
+                        .saturating_add(chunk.chars().count())
+                        .min(total_chars);
+                    let _ = tx_res.send(WorkerResponse::TranslationProgress(processed_chars));
+                }
                 None => return Ok(None),
             }
         }
@@ -1404,20 +1451,23 @@ fn run_translation_chunk(
         let piece = vocab.detokenize(&[token], true, true);
         output_bytes.extend_from_slice(&piece);
 
-        // 次のPFMLタグが出力されたら停止
+        let mut visible_chunk = String::new();
+        let mut stop_after_current_token = false;
         if let Ok(current_str) = std::str::from_utf8(&output_bytes) {
             let visible = current_str.split("<|plamo:tag|>").next().unwrap_or("");
             if visible.len() > streamed_len {
-                let chunk = visible[streamed_len..].to_owned();
+                visible_chunk = visible[streamed_len..].to_owned();
                 streamed_len = visible.len();
-                if !chunk.is_empty() {
-                    let _ = tx_res.send(WorkerResponse::TranslationChunk(chunk));
-                }
             }
 
-            if current_str.contains("<|plamo:tag|>") {
-                break;
-            }
+            stop_after_current_token = current_str.contains("<|plamo:tag|>");
+        }
+        let _ = tx_res.send(WorkerResponse::TranslationChunk {
+            text: visible_chunk,
+            generated_tokens: 1,
+        });
+        if stop_after_current_token {
+            break;
         }
 
         batch.clear();
