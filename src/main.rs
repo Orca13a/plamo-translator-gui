@@ -36,6 +36,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 520.0])
+            .with_min_inner_size([560.0, 300.0])
             .with_title("PLaMo 3 Translate (0.8B) - CPU Local"),
         ..Default::default()
     };
@@ -178,6 +179,12 @@ impl eframe::App for TranslatorApp {
             }
         }
 
+        egui::TopBottomPanel::bottom("status_panel")
+            .exact_height(28.0)
+            .show(ctx, |ui| {
+                ui.label(format!("ステータス: {}", self.status));
+            });
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("PLaMo 3 Translate 0.8B");
             ui.separator();
@@ -226,11 +233,12 @@ impl eframe::App for TranslatorApp {
                     };
 
                 columns[0].label(input_label);
+                let input_height = (columns[0].available_height()).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("input_scroll")
                     .show(&mut columns[0], |ui| {
                         ui.add_sized(
-                            [ui.available_width(), 360.0],
+                            [ui.available_width(), input_height],
                             egui::TextEdit::multiline(&mut self.input_text).hint_text(hint),
                         );
                     });
@@ -242,18 +250,16 @@ impl eframe::App for TranslatorApp {
                         self.status = "クリップボードにコピーしました".to_owned();
                     }
                 });
+                let output_height = (columns[1].available_height()).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("output_scroll")
                     .show(&mut columns[1], |ui| {
                         ui.add_sized(
-                            [ui.available_width(), 360.0],
+                            [ui.available_width(), output_height],
                             egui::TextEdit::multiline(&mut self.output_text),
                         );
                     });
             });
-
-            ui.separator();
-            ui.label(format!("ステータス: {}", self.status));
         });
 
         // 処理中はUIを継続的に再描画して結果を即座に反映
