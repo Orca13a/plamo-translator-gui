@@ -1,6 +1,6 @@
 # PLaMo 3 Translate GUI
 
-PLaMo 3 Translate 0.8Bを使用した、Windows向けのローカル翻訳アプリです。
+PLaMo 3 Translateを使用した、Windows向けのローカル翻訳アプリです。
 英語→日本語と日本語→英語の翻訳に対応し、翻訳処理はCPU上で実行されます。
 
 ## 主な機能
@@ -8,6 +8,7 @@ PLaMo 3 Translate 0.8Bを使用した、Windows向けのローカル翻訳アプ
 - 英語→日本語翻訳
 - 日本語→英語翻訳
 - 日本語への翻訳では敬体・常体を選択可能
+- `models/`内のGGUFファイルから翻訳モデルを選択可能（0.8B/2B/8B/31B、各量子化タイプ）
 - 翻訳するボタンまたは `Ctrl + Enter` で翻訳を実行
 - 翻訳結果をクリップボードへコピー
 - モデルデータをローカルで使用するため、翻訳処理に外部APIを使用しません
@@ -21,14 +22,20 @@ PLaMo 3 Translate 0.8Bを使用した、Windows向けのローカル翻訳アプ
 
 ## モデルの準備
 
-`models/`ディレクトリに、次のGGUFモデルを配置してください。
+`models/`ディレクトリに、使用するPLaMo 3 TranslateのGGUFモデルを配置してください。
+アプリ起動時にディレクトリ内の`.gguf`ファイルを検出し、画面上部の「翻訳モデル」から選択できます。
+0.8B/2B/8B/31Bや量子化タイプごとにファイル名を変えて複数配置すると、一覧から切り替えられます。
 
 ```text
-models/plamo-3-translate-0.8b-Q4_K_M.gguf
+models/plamo-3-translate-0.8b-<quantization>.gguf
+models/plamo-3-translate-2b-<quantization>.gguf
+models/plamo-3-translate-8b-<quantization>.gguf
+models/plamo-3-translate-31b-<quantization>.gguf
 ```
 
-モデルファイルはサイズが大きく、リポジトリには含めません。
-各自でPLaMo 3 Translateのモデルを入手し、上記のファイル名で配置してください。
+モデルファイルはサイズが大きく、リポジトリには含めません。各自でPLaMo 3 Translateのモデルを入手し、
+入手したファイル名のまま配置してください。`<quantization>`はプレースホルダーで、たとえば配布ファイルの量子化タイプが
+`Q4_K_M`、`Q4_0`、`Q2_K`などなら、そのタイプを含む実際のファイル名が一覧に表示されます。
 
 ## ビルドと実行
 

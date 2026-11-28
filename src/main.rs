@@ -9,7 +9,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -20,14 +20,18 @@ enum TranslationDirection {
     JapaneseToEnglish,
 }
 
-struct TranslateRequest {
-    text: String,
-    is_polite: bool,
-    direction: TranslationDirection,
+enum WorkerRequest {
+    LoadModel(PathBuf),
+    Translate {
+        text: String,
+        is_polite: bool,
+        direction: TranslationDirection,
+    },
 }
 
 enum WorkerResponse {
-    ModelLoaded,
+    ModelLoaded(PathBuf),
+    ModelLoadError(PathBuf, String),
     Translated(String),
     Error(String),
 }
@@ -37,7 +41,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([800.0, 520.0])
             .with_min_inner_size([560.0, 300.0])
-            .with_title("PLaMo 3 Translate (0.8B) - CPU Local"),
+            .with_title("PLaMo 3 Translate - CPU Local"),
         ..Default::default()
     };
 
@@ -78,20 +82,33 @@ struct TranslatorApp {
     output_text: String,
     is_polite: bool,
     direction: TranslationDirection,
+    models: Vec<PathBuf>,
+    selected_model: Option<usize>,
     status: String,
     is_busy: bool,
-    tx_req: Sender<TranslateRequest>,
+    tx_req: Sender<WorkerRequest>,
     rx_res: Receiver<WorkerResponse>,
+    model_loaded: bool,
 }
 
 impl TranslatorApp {
     fn new() -> Self {
-        let (tx_req, rx_req) = mpsc::channel::<TranslateRequest>();
+        let (models, discovery_error) = match discover_models() {
+            Ok(models) => (models, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let selected_model = models
+            .iter()
+            .position(|path| {
+                path.file_name().and_then(|name| name.to_str())
+                    == Some("plamo-3-translate-0.8b-Q4_K_M.gguf")
+            })
+            .or_else(|| (!models.is_empty()).then_some(0));
+        let (tx_req, rx_req) = mpsc::channel::<WorkerRequest>();
         let (tx_res, rx_res) = mpsc::channel::<WorkerResponse>();
 
         // 推論用のバックグラウンドスレッドを起動
         thread::spawn(move || {
-            let model_path = "models/plamo-3-translate-0.8b-Q4_K_M.gguf";
             let backend = match LlamaBackend::init() {
                 Ok(b) => b,
                 Err(e) => {
@@ -101,56 +118,111 @@ impl TranslatorApp {
             };
 
             let model_params = LlamaModelParams::default();
-            let model =
-                match LlamaModel::load_from_file(&backend, Path::new(model_path), &model_params) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = tx_res.send(WorkerResponse::Error(format!(
-                            "モデル読込失敗 ({model_path}): {e}"
-                        )));
-                        return;
+            let mut model = None;
+            while let Ok(request) = rx_req.recv() {
+                match request {
+                    WorkerRequest::LoadModel(model_path) => {
+                        model = None;
+                        match LlamaModel::load_from_file(&backend, &model_path, &model_params) {
+                            Ok(loaded_model) => {
+                                model = Some(loaded_model);
+                                let _ = tx_res.send(WorkerResponse::ModelLoaded(model_path));
+                            }
+                            Err(e) => {
+                                let _ = tx_res.send(WorkerResponse::ModelLoadError(
+                                    model_path,
+                                    e.to_string(),
+                                ));
+                            }
+                        }
                     }
-                };
-
-            let _ = tx_res.send(WorkerResponse::ModelLoaded);
-
-            // リクエスト待機ループ
-            while let Ok(req) = rx_req.recv() {
-                match run_translation(&backend, &model, &req.text, req.is_polite, req.direction) {
-                    Ok(result) => {
-                        let _ = tx_res.send(WorkerResponse::Translated(result));
-                    }
-                    Err(e) => {
-                        let _ = tx_res.send(WorkerResponse::Error(format!("推論エラー: {e}")));
+                    WorkerRequest::Translate {
+                        text,
+                        is_polite,
+                        direction,
+                    } => {
+                        let Some(model) = model.as_ref() else {
+                            let _ = tx_res.send(WorkerResponse::Error(
+                                "翻訳モデルが読み込まれていません".to_owned(),
+                            ));
+                            continue;
+                        };
+                        match run_translation(&backend, model, &text, is_polite, direction) {
+                            Ok(result) => {
+                                let _ = tx_res.send(WorkerResponse::Translated(result));
+                            }
+                            Err(e) => {
+                                let _ =
+                                    tx_res.send(WorkerResponse::Error(format!("推論エラー: {e}")));
+                            }
+                        }
                     }
                 }
             }
         });
+
+        let (status, is_busy) = if let Some(index) = selected_model {
+            let _ = tx_req.send(WorkerRequest::LoadModel(models[index].clone()));
+            ("モデルを読み込み中...".to_owned(), true)
+        } else if let Some(error) = discovery_error {
+            (format!("モデル一覧の取得に失敗しました: {error}"), false)
+        } else {
+            ("modelsフォルダーにGGUFモデルがありません".to_owned(), false)
+        };
 
         Self {
             input_text: String::new(),
             output_text: String::new(),
             is_polite: true,
             direction: TranslationDirection::EnglishToJapanese,
-            status: "モデルを読み込み中...".to_owned(),
-            is_busy: true, // モデル読込完了まで操作ロック
+            models,
+            selected_model,
+            status,
+            is_busy,
             tx_req,
             rx_res,
+            model_loaded: false,
         }
     }
 
     fn start_translation(&mut self) {
-        if self.is_busy || self.input_text.trim().is_empty() {
+        if self.is_busy || !self.model_loaded || self.input_text.trim().is_empty() {
             return;
         }
 
         self.is_busy = true;
         self.status = "翻訳中...".to_owned();
-        let _ = self.tx_req.send(TranslateRequest {
-            text: self.input_text.clone(),
-            is_polite: self.is_polite,
-            direction: self.direction,
-        });
+        if self
+            .tx_req
+            .send(WorkerRequest::Translate {
+                text: self.input_text.clone(),
+                is_polite: self.is_polite,
+                direction: self.direction,
+            })
+            .is_err()
+        {
+            self.is_busy = false;
+            self.status = "推論スレッドとの通信に失敗しました".to_owned();
+        }
+    }
+
+    fn select_model(&mut self, index: usize) {
+        if self.is_busy || self.selected_model == Some(index) {
+            return;
+        }
+
+        self.selected_model = Some(index);
+        self.is_busy = true;
+        self.model_loaded = false;
+        self.status = "モデルを読み込み中...".to_owned();
+        if self
+            .tx_req
+            .send(WorkerRequest::LoadModel(self.models[index].clone()))
+            .is_err()
+        {
+            self.is_busy = false;
+            self.status = "推論スレッドとの通信に失敗しました".to_owned();
+        }
     }
 }
 
@@ -166,8 +238,19 @@ impl eframe::App for TranslatorApp {
         while let Ok(res) = self.rx_res.try_recv() {
             self.is_busy = false;
             match res {
-                WorkerResponse::ModelLoaded => {
-                    self.status = "準備完了 (CPUモード)".to_owned();
+                WorkerResponse::ModelLoaded(path) => {
+                    self.model_loaded = true;
+                    self.status = format!(
+                        "準備完了: {} (CPUモード)",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                WorkerResponse::ModelLoadError(path, err) => {
+                    self.model_loaded = false;
+                    self.status = format!(
+                        "モデル読込失敗 ({}): {err}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
                 }
                 WorkerResponse::Translated(text) => {
                     self.output_text = text;
@@ -186,10 +269,34 @@ impl eframe::App for TranslatorApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("PLaMo 3 Translate 0.8B");
+            ui.heading("PLaMo 3 Translate");
             ui.separator();
 
-            // オプションバー
+            ui.horizontal(|ui| {
+                ui.label("翻訳モデル:");
+                let selected_text = self
+                    .selected_model
+                    .and_then(|index| self.models.get(index))
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "モデルがありません".to_owned());
+                let mut selected_model = self.selected_model;
+                ui.add_enabled_ui(!self.is_busy, |ui| {
+                    egui::ComboBox::from_id_salt("model_selector")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for (index, path) in self.models.iter().enumerate() {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                ui.selectable_value(&mut selected_model, Some(index), name);
+                            }
+                        });
+                });
+                if let Some(index) = selected_model {
+                    self.select_model(index);
+                }
+            });
+
+            // 翻訳オプション
             ui.horizontal(|ui| {
                 ui.label("翻訳方向:");
                 ui.radio_value(
@@ -210,7 +317,10 @@ impl eframe::App for TranslatorApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn = ui.add_enabled(!self.is_busy, egui::Button::new("  翻訳する  "));
+                    let btn = ui.add_enabled(
+                        !self.is_busy && self.model_loaded,
+                        egui::Button::new("  翻訳する  "),
+                    );
                     if btn.clicked() {
                         self.start_translation();
                     }
@@ -267,6 +377,34 @@ impl eframe::App for TranslatorApp {
             ctx.request_repaint();
         }
     }
+}
+
+fn discover_models() -> Result<Vec<PathBuf>> {
+    let models_dir = Path::new("models");
+    let entries = std::fs::read_dir(models_dir)
+        .with_context(|| format!("モデルフォルダーを読み込めません: {}", models_dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("モデルフォルダー内の項目を読み込めません")?;
+    let mut models = Vec::new();
+    for entry in entries {
+        if entry
+            .file_type()
+            .context("モデルファイルの種類を確認できません")?
+            .is_file()
+        {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+            {
+                models.push(path);
+            }
+        }
+    }
+    models.sort();
+    Ok(models)
 }
 
 // PFML3プロンプトによる翻訳実行処理
