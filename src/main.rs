@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use eframe::egui;
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -296,14 +297,44 @@ impl TranslatorApp {
 
             let model_params = LlamaModelParams::default();
             let mut model = None;
+            let mut context: Option<LlamaContext<'static>> = None;
             while let Ok(request) = rx_req.recv() {
                 match request {
                     WorkerRequest::LoadModel(model_path) => {
+                        context = None;
                         model = None;
                         match LlamaModel::load_from_file(&backend, &model_path, &model_params) {
                             Ok(loaded_model) => {
                                 model = Some(loaded_model);
-                                let _ = tx_res.send(WorkerResponse::ModelLoaded(model_path));
+                                let ctx_params = LlamaContextParams::default()
+                                    .with_n_ctx(NonZeroU32::new(8192))
+                                    .with_n_threads(4);
+                                let context_result = model
+                                    .as_ref()
+                                    .expect("loaded model must exist")
+                                    .new_context(&backend, ctx_params);
+                                match context_result {
+                                    Ok(loaded_context) => {
+                                        // This context is dropped before the model is dropped or replaced.
+                                        let loaded_context = unsafe {
+                                            std::mem::transmute::<
+                                                LlamaContext<'_>,
+                                                LlamaContext<'static>,
+                                            >(
+                                                loaded_context
+                                            )
+                                        };
+                                        context = Some(loaded_context);
+                                        let _ =
+                                            tx_res.send(WorkerResponse::ModelLoaded(model_path));
+                                    }
+                                    Err(error) => {
+                                        let _ = tx_res.send(WorkerResponse::ModelLoadError(
+                                            model_path,
+                                            format!("Context作成失敗: {error}"),
+                                        ));
+                                    }
+                                };
                             }
                             Err(e) => {
                                 let _ = tx_res.send(WorkerResponse::ModelLoadError(
@@ -318,15 +349,16 @@ impl TranslatorApp {
                         is_polite,
                         target_language,
                     } => {
-                        let Some(model) = model.as_ref() else {
+                        let (Some(model), Some(context)) = (model.as_ref(), context.as_mut())
+                        else {
                             let _ = tx_res.send(WorkerResponse::Error(
                                 "翻訳モデルが読み込まれていません".to_owned(),
                             ));
                             continue;
                         };
                         match run_translation(
-                            &backend,
                             model,
+                            context,
                             &text,
                             is_polite,
                             target_language,
@@ -750,14 +782,15 @@ fn discover_models() -> Result<Vec<PathBuf>> {
 
 // PFML3プロンプトによる翻訳実行処理
 fn run_translation(
-    backend: &LlamaBackend,
     model: &LlamaModel,
+    context: &mut LlamaContext<'_>,
     text: &str,
     is_polite: bool,
     target_language: TranslationLanguage,
     tx_res: &Sender<WorkerResponse>,
     cancel_translation: &AtomicBool,
 ) -> Result<Option<String>> {
+    context.clear_kv_cache();
     let chunks = split_translation_text(text);
     if chunks.len() > 1 {
         let mut translated_chunks = Vec::with_capacity(chunks.len());
@@ -767,8 +800,8 @@ fn run_translation(
             }
 
             match run_translation_chunk(
-                backend,
                 model,
+                context,
                 &chunk,
                 is_polite,
                 target_language,
@@ -784,8 +817,8 @@ fn run_translation(
     }
 
     run_translation_chunk(
-        backend,
         model,
+        context,
         text,
         is_polite,
         target_language,
@@ -854,8 +887,8 @@ fn char_boundary_at(text: &str, char_index: usize) -> usize {
 }
 
 fn run_translation_chunk(
-    backend: &LlamaBackend,
     model: &LlamaModel,
+    context: &mut LlamaContext<'_>,
     text: &str,
     is_polite: bool,
     target_language: TranslationLanguage,
@@ -864,14 +897,6 @@ fn run_translation_chunk(
 ) -> Result<Option<String>> {
     const CONTEXT_SIZE: u32 = 8192;
     const BATCH_SIZE: usize = 8192;
-
-    let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(CONTEXT_SIZE))
-        .with_n_threads(4); // CPUの物理コア数に合わせて調整可能
-
-    let mut ctx = model
-        .new_context(backend, ctx_params)
-        .context("Context作成失敗")?;
 
     let prompt = if target_language.code == "ja" {
         let form_tag = if is_polite { "polite" } else { "plain" };
@@ -909,7 +934,7 @@ fn run_translation_chunk(
         batch.add(token, i as i32, &[0], i == last_index)?;
     }
 
-    ctx.decode(&mut batch)?;
+    context.decode(&mut batch)?;
     if cancel_translation.load(Ordering::SeqCst) {
         return Ok(None);
     }
@@ -924,7 +949,7 @@ fn run_translation_chunk(
             return Ok(None);
         }
 
-        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        let token = sampler.sample(context, batch.n_tokens() - 1);
         sampler.accept(token);
 
         if vocab.is_eog(token) {
@@ -953,7 +978,7 @@ fn run_translation_chunk(
         batch.clear();
         batch.add(token, cur_pos, &[0], true)?;
         cur_pos += 1;
-        ctx.decode(&mut batch)?;
+        context.decode(&mut batch)?;
     }
 
     let decoded = String::from_utf8_lossy(&output_bytes);
