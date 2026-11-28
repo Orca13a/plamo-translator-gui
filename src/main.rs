@@ -445,6 +445,7 @@ impl eframe::App for TranslatorApp {
                 let output_height = (columns[1].available_height()).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("output_scroll")
+                    .stick_to_bottom(self.is_translating)
                     .show(&mut columns[1], |ui| {
                         let mut output_text = self.output_text.as_str();
                         ui.add_sized(
