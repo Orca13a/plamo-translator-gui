@@ -547,6 +547,34 @@ impl eframe::App for TranslatorApp {
                 ui.label(format!("ステータス: {}", self.status));
             });
 
+        egui::TopBottomPanel::bottom("action_panel")
+            .exact_height(44.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if ui
+                        .add_enabled(self.is_translating, egui::Button::new("  停止  "))
+                        .clicked()
+                    {
+                        self.stop_translation();
+                    }
+                    if ui
+                        .add_enabled(!self.is_busy, egui::Button::new("  クリア  "))
+                        .clicked()
+                    {
+                        self.input_text.clear();
+                        self.output_text.clear();
+                        self.status = "入力と訳文をクリアしました".to_owned();
+                    }
+                    let translate_btn = ui.add_enabled(
+                        !self.is_busy && self.model_loaded,
+                        egui::Button::new("  翻訳する  "),
+                    );
+                    if translate_btn.clicked() {
+                        self.start_translation();
+                    }
+                });
+            });
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("翻訳モデル:");
@@ -629,22 +657,6 @@ impl eframe::App for TranslatorApp {
                     ui.radio_value(&mut self.is_polite, true, "です・ます調（敬体）");
                     ui.radio_value(&mut self.is_polite, false, "だ・である調（常体）");
                 }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(self.is_translating, egui::Button::new("  停止  "))
-                        .clicked()
-                    {
-                        self.stop_translation();
-                    }
-                    let translate_btn = ui.add_enabled(
-                        !self.is_busy && self.model_loaded,
-                        egui::Button::new("  翻訳する  "),
-                    );
-                    if translate_btn.clicked() {
-                        self.start_translation();
-                    }
-                });
             });
 
             ui.add_space(8.0);
