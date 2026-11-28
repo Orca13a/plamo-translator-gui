@@ -379,9 +379,10 @@ impl eframe::App for TranslatorApp {
                 egui::ScrollArea::vertical()
                     .id_salt("output_scroll")
                     .show(&mut columns[1], |ui| {
+                        let mut output_text = self.output_text.as_str();
                         ui.add_sized(
                             [ui.available_width(), output_height],
-                            egui::TextEdit::multiline(&mut self.output_text),
+                            egui::TextEdit::multiline(&mut output_text),
                         );
                     });
             });
