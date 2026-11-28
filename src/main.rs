@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // リリースビルド時に黒いコンソール窓を消す
 
 use anyhow::{Context, Result};
+use arboard::Clipboard;
 use eframe::egui;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -265,6 +266,11 @@ struct TranslatorApp {
     rx_res: Receiver<WorkerResponse>,
     model_loaded: bool,
     cancel_translation: Arc<AtomicBool>,
+    clipboard_monitoring: bool,
+    clipboard: Option<Clipboard>,
+    last_clipboard_text: Option<String>,
+    ignored_clipboard_text: Option<String>,
+    pending_clipboard_translation: bool,
 }
 
 impl TranslatorApp {
@@ -405,6 +411,74 @@ impl TranslatorApp {
             rx_res,
             model_loaded: false,
             cancel_translation,
+            clipboard_monitoring: false,
+            clipboard: None,
+            last_clipboard_text: None,
+            ignored_clipboard_text: None,
+            pending_clipboard_translation: false,
+        }
+    }
+
+    fn set_clipboard_monitoring(&mut self, enabled: bool) {
+        if !enabled {
+            self.clipboard_monitoring = false;
+            self.clipboard = None;
+            self.last_clipboard_text = None;
+            self.ignored_clipboard_text = None;
+            self.pending_clipboard_translation = false;
+            return;
+        }
+
+        self.clipboard_monitoring = false;
+        self.ignored_clipboard_text = None;
+        let mut clipboard = match Clipboard::new() {
+            Ok(clipboard) => clipboard,
+            Err(error) => {
+                self.status = format!("クリップボードを利用できません: {error}");
+                return;
+            }
+        };
+        match clipboard.get_text() {
+            Ok(text) => {
+                self.last_clipboard_text = Some(text);
+                self.clipboard = Some(clipboard);
+                self.clipboard_monitoring = true;
+                self.status = "クリップボードを監視中".to_owned();
+            }
+            Err(error) => {
+                self.status = format!("クリップボードを読み取れません: {error}");
+            }
+        }
+    }
+
+    fn poll_clipboard(&mut self) {
+        if !self.clipboard_monitoring {
+            return;
+        }
+
+        let result = self
+            .clipboard
+            .as_mut()
+            .expect("clipboard must exist while monitoring")
+            .get_text();
+        match result {
+            Ok(text) => {
+                if self.ignored_clipboard_text.as_deref() == Some(text.as_str()) {
+                    self.ignored_clipboard_text = None;
+                    self.last_clipboard_text = Some(text);
+                } else if self.last_clipboard_text.as_deref() != Some(text.as_str()) {
+                    self.ignored_clipboard_text = None;
+                    self.last_clipboard_text = Some(text.clone());
+                    if !text.trim().is_empty() {
+                        self.input_text = text;
+                        self.pending_clipboard_translation = true;
+                    }
+                }
+            }
+            Err(error) => {
+                self.set_clipboard_monitoring(false);
+                self.status = format!("クリップボードを読み取れません: {error}");
+            }
         }
     }
 
@@ -659,6 +733,14 @@ impl eframe::App for TranslatorApp {
                 }
             });
 
+            ui.horizontal(|ui| {
+                let response = ui.checkbox(&mut self.clipboard_monitoring, "クリップボード監視");
+                if response.changed() {
+                    self.set_clipboard_monitoring(self.clipboard_monitoring);
+                }
+                ui.label("コピーしたテキストを入力して自動翻訳");
+            });
+
             ui.add_space(8.0);
 
             // 入力・出力エリア（左右2分割）
@@ -716,9 +798,31 @@ impl eframe::App for TranslatorApp {
             });
         });
 
+        let copied_text = ctx.output(|output| {
+            output
+                .commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+        });
+        if let Some(text) = copied_text {
+            self.ignored_clipboard_text = Some(text);
+        }
+
+        self.poll_clipboard();
+        if self.pending_clipboard_translation && !self.is_busy && self.model_loaded {
+            self.pending_clipboard_translation = false;
+            self.start_translation();
+        }
+
         // 処理中はUIを継続的に再描画して結果を即座に反映
         if self.is_busy {
             ctx.request_repaint();
+        } else if self.clipboard_monitoring {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
     }
 }
