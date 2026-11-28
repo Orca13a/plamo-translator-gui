@@ -1,0 +1,350 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // リリースビルド時に黒いコンソール窓を消す
+
+use anyhow::{Context, Result};
+use eframe::egui;
+use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::llama_backend::LlamaBackend;
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::sampling::LlamaSampler;
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+// UIと推論スレッド間のメッセージ
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranslationDirection {
+    EnglishToJapanese,
+    JapaneseToEnglish,
+}
+
+struct TranslateRequest {
+    text: String,
+    is_polite: bool,
+    direction: TranslationDirection,
+}
+
+enum WorkerResponse {
+    ModelLoaded,
+    Translated(String),
+    Error(String),
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([800.0, 520.0])
+            .with_title("PLaMo 3 Translate (0.8B) - CPU Local"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PLaMo 3 Translate",
+        options,
+        Box::new(|cc| {
+            setup_japanese_font(&cc.egui_ctx);
+            Ok(Box::new(TranslatorApp::new()))
+        }),
+    )
+}
+
+// Windows標準の「メイリオ」を読み込んで日本語表示に対応
+fn setup_japanese_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(font_data) = std::fs::read("C:\\Windows\\Fonts\\meiryo.ttc") {
+        fonts.font_data.insert(
+            "meiryo".to_owned(),
+            egui::FontData::from_owned(font_data).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "meiryo".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "meiryo".to_owned());
+        ctx.set_fonts(fonts);
+    }
+}
+
+struct TranslatorApp {
+    input_text: String,
+    output_text: String,
+    is_polite: bool,
+    direction: TranslationDirection,
+    status: String,
+    is_busy: bool,
+    tx_req: Sender<TranslateRequest>,
+    rx_res: Receiver<WorkerResponse>,
+}
+
+impl TranslatorApp {
+    fn new() -> Self {
+        let (tx_req, rx_req) = mpsc::channel::<TranslateRequest>();
+        let (tx_res, rx_res) = mpsc::channel::<WorkerResponse>();
+
+        // 推論用のバックグラウンドスレッドを起動
+        thread::spawn(move || {
+            let model_path = "models/plamo-3-translate-0.8b-Q4_K_M.gguf";
+            let backend = match LlamaBackend::init() {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx_res.send(WorkerResponse::Error(format!("Backend初期化失敗: {e}")));
+                    return;
+                }
+            };
+
+            let model_params = LlamaModelParams::default();
+            let model =
+                match LlamaModel::load_from_file(&backend, Path::new(model_path), &model_params) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx_res.send(WorkerResponse::Error(format!(
+                            "モデル読込失敗 ({model_path}): {e}"
+                        )));
+                        return;
+                    }
+                };
+
+            let _ = tx_res.send(WorkerResponse::ModelLoaded);
+
+            // リクエスト待機ループ
+            while let Ok(req) = rx_req.recv() {
+                match run_translation(&backend, &model, &req.text, req.is_polite, req.direction) {
+                    Ok(result) => {
+                        let _ = tx_res.send(WorkerResponse::Translated(result));
+                    }
+                    Err(e) => {
+                        let _ = tx_res.send(WorkerResponse::Error(format!("推論エラー: {e}")));
+                    }
+                }
+            }
+        });
+
+        Self {
+            input_text: String::new(),
+            output_text: String::new(),
+            is_polite: true,
+            direction: TranslationDirection::EnglishToJapanese,
+            status: "モデルを読み込み中...".to_owned(),
+            is_busy: true, // モデル読込完了まで操作ロック
+            tx_req,
+            rx_res,
+        }
+    }
+
+    fn start_translation(&mut self) {
+        if self.is_busy || self.input_text.trim().is_empty() {
+            return;
+        }
+
+        self.is_busy = true;
+        self.status = "翻訳中...".to_owned();
+        let _ = self.tx_req.send(TranslateRequest {
+            text: self.input_text.clone(),
+            is_polite: self.is_polite,
+            direction: self.direction,
+        });
+    }
+}
+
+impl eframe::App for TranslatorApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let ctrl_enter =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+        if ctrl_enter {
+            self.start_translation();
+        }
+
+        // ワーカースレッドからの応答を確認
+        while let Ok(res) = self.rx_res.try_recv() {
+            self.is_busy = false;
+            match res {
+                WorkerResponse::ModelLoaded => {
+                    self.status = "準備完了 (CPUモード)".to_owned();
+                }
+                WorkerResponse::Translated(text) => {
+                    self.output_text = text;
+                    self.status = "翻訳完了".to_owned();
+                }
+                WorkerResponse::Error(err) => {
+                    self.status = err;
+                }
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("PLaMo 3 Translate 0.8B");
+            ui.separator();
+
+            // オプションバー
+            ui.horizontal(|ui| {
+                ui.label("翻訳方向:");
+                ui.radio_value(
+                    &mut self.direction,
+                    TranslationDirection::EnglishToJapanese,
+                    "英語 → 日本語",
+                );
+                ui.radio_value(
+                    &mut self.direction,
+                    TranslationDirection::JapaneseToEnglish,
+                    "日本語 → 英語",
+                );
+
+                if self.direction == TranslationDirection::EnglishToJapanese {
+                    ui.label("文体:");
+                    ui.radio_value(&mut self.is_polite, true, "です・ます調（敬体）");
+                    ui.radio_value(&mut self.is_polite, false, "だ・である調（常体）");
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = ui.add_enabled(!self.is_busy, egui::Button::new("  翻訳する  "));
+                    if btn.clicked() {
+                        self.start_translation();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 入力・出力エリア（左右2分割）
+            ui.columns(2, |columns| {
+                let (input_label, output_label, hint) =
+                    if self.direction == TranslationDirection::EnglishToJapanese {
+                        (
+                            "英語 (原文):",
+                            "日本語 (訳文):",
+                            "Enter English text here...",
+                        )
+                    } else {
+                        ("日本語 (原文):", "英語 (訳文):", "日本語の文章を入力...")
+                    };
+
+                columns[0].label(input_label);
+                egui::ScrollArea::vertical()
+                    .id_salt("input_scroll")
+                    .show(&mut columns[0], |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 360.0],
+                            egui::TextEdit::multiline(&mut self.input_text).hint_text(hint),
+                        );
+                    });
+
+                columns[1].horizontal(|ui| {
+                    ui.label(output_label);
+                    if ui.small_button("コピー").clicked() && !self.output_text.is_empty() {
+                        ui.ctx().copy_text(self.output_text.clone());
+                        self.status = "クリップボードにコピーしました".to_owned();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("output_scroll")
+                    .show(&mut columns[1], |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 360.0],
+                            egui::TextEdit::multiline(&mut self.output_text),
+                        );
+                    });
+            });
+
+            ui.separator();
+            ui.label(format!("ステータス: {}", self.status));
+        });
+
+        // 処理中はUIを継続的に再描画して結果を即座に反映
+        if self.is_busy {
+            ctx.request_repaint();
+        }
+    }
+}
+
+// PFML3プロンプトによる翻訳実行処理
+fn run_translation(
+    backend: &LlamaBackend,
+    model: &LlamaModel,
+    text: &str,
+    is_polite: bool,
+    direction: TranslationDirection,
+) -> Result<String> {
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(2048))
+        .with_n_threads(4); // CPUの物理コア数に合わせて調整可能
+
+    let mut ctx = model
+        .new_context(backend, ctx_params)
+        .context("Context作成失敗")?;
+
+    let prompt = match direction {
+        TranslationDirection::EnglishToJapanese => {
+            let form_tag = if is_polite { "polite" } else { "plain" };
+            format!(
+                "<|plamo:tag|>dataset<|plamo:msg|>translation\
+                 <|plamo:tag|>input<|plamo:msg|>{}\
+                 <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja\
+                 <|plamo:key|>form<|plamo:val|>{}<|plamo:msg|>",
+                text.trim(),
+                form_tag
+            )
+        }
+        TranslationDirection::JapaneseToEnglish => format!(
+            "<|plamo:tag|>dataset<|plamo:msg|>translation\
+             <|plamo:tag|>input<|plamo:msg|>{}\
+             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>",
+            text.trim()
+        ),
+    };
+
+    let vocab = model.vocab();
+    let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    let mut batch = LlamaBatch::new(2048, 1);
+
+    let last_index = tokens.len() - 1;
+    for (i, token) in tokens.into_iter().enumerate() {
+        batch.add(token, i as i32, &[0], i == last_index)?;
+    }
+
+    ctx.decode(&mut batch)?;
+
+    let mut sampler = LlamaSampler::greedy(); // temperature=0 相当
+    let mut output_bytes = Vec::new();
+    let mut cur_pos = batch.n_tokens();
+
+    for _ in 0..1024 {
+        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        sampler.accept(token);
+
+        if vocab.is_eog(token) {
+            break;
+        }
+
+        let piece = vocab.detokenize(&[token], true, true);
+        output_bytes.extend_from_slice(&piece);
+
+        // 次のPFMLタグが出力されたら停止
+        if let Ok(current_str) = std::str::from_utf8(&output_bytes) {
+            if current_str.contains("<|plamo:tag|>") {
+                break;
+            }
+        }
+
+        batch.clear();
+        batch.add(token, cur_pos, &[0], true)?;
+        cur_pos += 1;
+        ctx.decode(&mut batch)?;
+    }
+
+    let decoded = String::from_utf8_lossy(&output_bytes);
+    let result = decoded
+        .split("<|plamo:tag|>")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+
+    Ok(result)
+}

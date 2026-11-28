@@ -1,0 +1,19 @@
+# Rust build output
+/target/
+
+# Release binaries and debugger output
+*.exe
+*.pdb
+
+# Local GGUF models
+/models/*.gguf
+/models/*.gguf.*
+!/models/.gitkeep
+
+# Editor and OS files
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
