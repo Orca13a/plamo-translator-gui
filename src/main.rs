@@ -284,9 +284,6 @@ impl eframe::App for TranslatorApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("PLaMo 3 Translate");
-            ui.separator();
-
             ui.horizontal(|ui| {
                 ui.label("翻訳モデル:");
                 let selected_text = self
