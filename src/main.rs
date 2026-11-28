@@ -32,6 +32,7 @@ enum WorkerRequest {
 enum WorkerResponse {
     ModelLoaded(PathBuf),
     ModelLoadError(PathBuf, String),
+    TranslationChunk(String),
     Translated(String),
     Error(String),
 }
@@ -147,7 +148,14 @@ impl TranslatorApp {
                             ));
                             continue;
                         };
-                        match run_translation(&backend, model, &text, is_polite, direction) {
+                        match run_translation(
+                            &backend,
+                            model,
+                            &text,
+                            is_polite,
+                            direction,
+                            &tx_res,
+                        ) {
                             Ok(result) => {
                                 let _ = tx_res.send(WorkerResponse::Translated(result));
                             }
@@ -191,6 +199,7 @@ impl TranslatorApp {
         }
 
         self.is_busy = true;
+        self.output_text.clear();
         self.status = "翻訳中...".to_owned();
         if self
             .tx_req
@@ -236,9 +245,9 @@ impl eframe::App for TranslatorApp {
 
         // ワーカースレッドからの応答を確認
         while let Ok(res) = self.rx_res.try_recv() {
-            self.is_busy = false;
             match res {
                 WorkerResponse::ModelLoaded(path) => {
+                    self.is_busy = false;
                     self.model_loaded = true;
                     self.status = format!(
                         "準備完了: {} (CPUモード)",
@@ -246,17 +255,23 @@ impl eframe::App for TranslatorApp {
                     );
                 }
                 WorkerResponse::ModelLoadError(path, err) => {
+                    self.is_busy = false;
                     self.model_loaded = false;
                     self.status = format!(
                         "モデル読込失敗 ({}): {err}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
                 }
+                WorkerResponse::TranslationChunk(chunk) => {
+                    self.output_text.push_str(&chunk);
+                }
                 WorkerResponse::Translated(text) => {
+                    self.is_busy = false;
                     self.output_text = text;
                     self.status = "翻訳完了".to_owned();
                 }
                 WorkerResponse::Error(err) => {
+                    self.is_busy = false;
                     self.status = err;
                 }
             }
@@ -414,6 +429,7 @@ fn run_translation(
     text: &str,
     is_polite: bool,
     direction: TranslationDirection,
+    tx_res: &Sender<WorkerResponse>,
 ) -> Result<String> {
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(2048))
@@ -456,6 +472,7 @@ fn run_translation(
 
     let mut sampler = LlamaSampler::greedy(); // temperature=0 相当
     let mut output_bytes = Vec::new();
+    let mut streamed_len = 0;
     let mut cur_pos = batch.n_tokens();
 
     for _ in 0..1024 {
@@ -471,6 +488,18 @@ fn run_translation(
 
         // 次のPFMLタグが出力されたら停止
         if let Ok(current_str) = std::str::from_utf8(&output_bytes) {
+            let visible = current_str
+                .split("<|plamo:tag|>")
+                .next()
+                .unwrap_or("");
+            if visible.len() > streamed_len {
+                let chunk = visible[streamed_len..].to_owned();
+                streamed_len = visible.len();
+                if !chunk.is_empty() {
+                    let _ = tx_res.send(WorkerResponse::TranslationChunk(chunk));
+                }
+            }
+
             if current_str.contains("<|plamo:tag|>") {
                 break;
             }
