@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/setting.json
 
 # Release binaries and debugger output
 *.exe

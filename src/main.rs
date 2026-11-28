@@ -10,6 +10,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,6 +19,7 @@ use std::sync::{
     Arc,
 };
 use std::thread;
+use std::time::{Duration, Instant};
 
 // UIと推論スレッド間のメッセージ
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,22 +110,116 @@ enum WorkerResponse {
 }
 
 fn main() -> eframe::Result<()> {
+    let settings_path = settings_path();
+    let (settings, settings_error) =
+        load_settings(settings_path.as_ref().ok().map(|path| path.as_path()));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(settings.window_size())
+        .with_min_inner_size([560.0, 300.0])
+        .with_title("PLaMo 3 Translate - CPU Local");
+    if let Some(position) = settings.window_position() {
+        viewport = viewport.with_position(position);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 520.0])
-            .with_min_inner_size([560.0, 300.0])
-            .with_title("PLaMo 3 Translate - CPU Local"),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "PLaMo 3 Translate",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             setup_language_fonts(&cc.egui_ctx);
-            Ok(Box::new(TranslatorApp::new()))
+            Ok(Box::new(TranslatorApp::new(
+                settings,
+                settings_path.ok(),
+                settings_error,
+            )))
         }),
     )
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct AppSettings {
+    model: Option<String>,
+    source_language: String,
+    target_language: String,
+    is_polite: bool,
+    window_width: f32,
+    window_height: f32,
+    window_x: Option<f32>,
+    window_y: Option<f32>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            model: None,
+            source_language: AUTO_LANGUAGE.code.to_owned(),
+            target_language: LANGUAGES[0].code.to_owned(),
+            is_polite: true,
+            window_width: 800.0,
+            window_height: 520.0,
+            window_x: None,
+            window_y: None,
+        }
+    }
+}
+
+impl AppSettings {
+    fn window_size(&self) -> [f32; 2] {
+        [
+            valid_window_dimension(self.window_width, 560.0, 800.0),
+            valid_window_dimension(self.window_height, 300.0, 520.0),
+        ]
+    }
+
+    fn window_position(&self) -> Option<[f32; 2]> {
+        match (self.window_x, self.window_y) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some([x, y]),
+            _ => None,
+        }
+    }
+}
+
+fn valid_window_dimension(dimension: f32, minimum: f32, default: f32) -> f32 {
+    if dimension.is_finite() && dimension >= minimum {
+        dimension
+    } else {
+        default
+    }
+}
+
+fn settings_path() -> Result<PathBuf> {
+    Ok(std::env::current_dir()
+        .context("カレントフォルダーを取得できません")?
+        .join("setting.json"))
+}
+
+fn load_settings(path: Option<&Path>) -> (AppSettings, Option<String>) {
+    let Some(path) = path else {
+        return (
+            AppSettings::default(),
+            Some("設定保存先を特定できません".to_owned()),
+        );
+    };
+    match std::fs::read_to_string(path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(settings) => (settings, None),
+            Err(error) => (
+                AppSettings::default(),
+                Some(format!("設定ファイルを読み込めません: {error}")),
+            ),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (AppSettings::default(), None)
+        }
+        Err(error) => (
+            AppSettings::default(),
+            Some(format!("設定ファイルを読み込めません: {error}")),
+        ),
+    }
 }
 
 // 翻訳ウィンドウ専用に使うフォントを登録する
@@ -271,21 +367,43 @@ struct TranslatorApp {
     last_clipboard_text: Option<String>,
     ignored_clipboard_text: Option<String>,
     pending_clipboard_translation: bool,
+    settings: AppSettings,
+    settings_path: Option<PathBuf>,
+    settings_error: Option<String>,
+    settings_dirty_since: Option<Instant>,
 }
 
 impl TranslatorApp {
-    fn new() -> Self {
+    fn new(
+        settings: AppSettings,
+        settings_path: Option<PathBuf>,
+        settings_error: Option<String>,
+    ) -> Self {
         let (models, discovery_error) = match discover_models() {
             Ok(models) => (models, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        let selected_model = models
-            .iter()
-            .position(|path| {
-                path.file_name().and_then(|name| name.to_str())
-                    == Some("plamo-3-translate-0.8b-Q4_K_M.gguf")
+        let selected_model = settings
+            .model
+            .as_deref()
+            .and_then(|saved_model| {
+                models.iter().position(|path| {
+                    path.file_name().and_then(|name| name.to_str()) == Some(saved_model)
+                })
+            })
+            .or_else(|| {
+                models.iter().position(|path| {
+                    path.file_name().and_then(|name| name.to_str())
+                        == Some("plamo-3-translate-0.8b-Q4_K_M.gguf")
+                })
             })
             .or_else(|| (!models.is_empty()).then_some(0));
+        let source_language = if settings.source_language == AUTO_LANGUAGE.code {
+            AUTO_LANGUAGE
+        } else {
+            language_from_code(&settings.source_language).unwrap_or(AUTO_LANGUAGE)
+        };
+        let target_language = language_from_code(&settings.target_language).unwrap_or(LANGUAGES[0]);
         let (tx_req, rx_req) = mpsc::channel::<WorkerRequest>();
         let (tx_res, rx_res) = mpsc::channel::<WorkerResponse>();
         let cancel_translation = Arc::new(AtomicBool::new(false));
@@ -395,13 +513,17 @@ impl TranslatorApp {
         } else {
             ("modelsフォルダーにGGUFモデルがありません".to_owned(), false)
         };
+        let status = settings_error
+            .as_ref()
+            .map(|error| format!("{status} / {error}"))
+            .unwrap_or(status);
 
         Self {
             input_text: String::new(),
             output_text: String::new(),
-            is_polite: true,
-            source_language: AUTO_LANGUAGE,
-            target_language: LANGUAGES[0],
+            is_polite: settings.is_polite,
+            source_language,
+            target_language,
             models,
             selected_model,
             status,
@@ -416,6 +538,74 @@ impl TranslatorApp {
             last_clipboard_text: None,
             ignored_clipboard_text: None,
             pending_clipboard_translation: false,
+            settings,
+            settings_path,
+            settings_error,
+            settings_dirty_since: None,
+        }
+    }
+
+    fn persist_settings(&self) -> Result<()> {
+        let path = self
+            .settings_path
+            .as_ref()
+            .context("設定保存先を特定できません")?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("設定フォルダーを作成できません: {}", parent.display()))?;
+        }
+        let contents =
+            serde_json::to_string_pretty(&self.settings).context("設定をJSONに変換できません")?;
+        std::fs::write(path, contents)
+            .with_context(|| format!("設定ファイルを書き込めません: {}", path.display()))
+    }
+
+    fn update_settings(&mut self, ctx: &egui::Context) {
+        let mut settings = self.settings.clone();
+        settings.model = self
+            .selected_model
+            .and_then(|index| self.models.get(index))
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        settings.source_language = self.source_language.code.to_owned();
+        settings.target_language = self.target_language.code.to_owned();
+        settings.is_polite = self.is_polite;
+        if let Some(size) = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.size())) {
+            if size.x.is_finite() && size.y.is_finite() && size.x >= 100.0 && size.y >= 100.0 {
+                settings.window_width = size.x;
+                settings.window_height = size.y;
+            }
+        }
+        if let Some(position) = ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min))
+        {
+            if position.x.is_finite() && position.y.is_finite() {
+                settings.window_x = Some(position.x);
+                settings.window_y = Some(position.y);
+            }
+        }
+
+        if settings != self.settings {
+            self.settings = settings;
+            self.settings_dirty_since = Some(Instant::now());
+        }
+
+        if self
+            .settings_dirty_since
+            .map(|dirty_since| dirty_since.elapsed() >= Duration::from_millis(750))
+            .unwrap_or(false)
+        {
+            match self.persist_settings() {
+                Ok(()) => {
+                    self.settings_dirty_since = None;
+                    self.settings_error = None;
+                }
+                Err(error) => {
+                    let message = format!("設定を保存できません: {error:#}");
+                    self.status = message.clone();
+                    self.settings_error = Some(message);
+                    self.settings_dirty_since = Some(Instant::now());
+                }
+            }
         }
     }
 
@@ -538,6 +728,14 @@ impl TranslatorApp {
     }
 }
 
+impl Drop for TranslatorApp {
+    fn drop(&mut self) {
+        if let Err(error) = self.persist_settings() {
+            eprintln!("設定を保存できません: {error:#}");
+        }
+    }
+}
+
 impl eframe::App for TranslatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let ime_commit_enter = ctx.input(|input| {
@@ -581,6 +779,9 @@ impl eframe::App for TranslatorApp {
                         "準備完了: {} (CPUモード)",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
+                    if let Some(error) = &self.settings_error {
+                        self.status.push_str(&format!(" / {error}"));
+                    }
                 }
                 WorkerResponse::ModelLoadError(path, err) => {
                     self.is_busy = false;
@@ -817,10 +1018,14 @@ impl eframe::App for TranslatorApp {
             self.pending_clipboard_translation = false;
             self.start_translation();
         }
+        self.update_settings(ctx);
 
         // 処理中はUIを継続的に再描画して結果を即座に反映
         if self.is_busy {
             ctx.request_repaint();
+        } else if let Some(dirty_since) = self.settings_dirty_since {
+            let remaining = Duration::from_millis(750).saturating_sub(dirty_since.elapsed());
+            ctx.request_repaint_after(remaining);
         } else if self.clipboard_monitoring {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
@@ -866,6 +1071,13 @@ fn find_language(code: &'static str) -> TranslationLanguage {
         .find(|language| language.code == code)
         .copied()
         .unwrap_or(LANGUAGES[1])
+}
+
+fn language_from_code(code: &str) -> Option<TranslationLanguage> {
+    LANGUAGES
+        .iter()
+        .find(|language| language.code == code)
+        .copied()
 }
 
 fn discover_models() -> Result<Vec<PathBuf>> {
@@ -1110,5 +1322,64 @@ fn run_translation_chunk(
         Ok(None)
     } else {
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn loads_saved_preferences() {
+        let unique_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "plamo-translator-settings-{}-{unique_id}.json",
+            std::process::id()
+        ));
+        let expected = AppSettings {
+            model: Some("custom-model.gguf".to_owned()),
+            source_language: "en".to_owned(),
+            target_language: "ja".to_owned(),
+            is_polite: false,
+            window_width: 1024.0,
+            window_height: 768.0,
+            window_x: Some(-1800.0),
+            window_y: Some(120.0),
+        };
+        std::fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+
+        let (actual, error) = load_settings(Some(&path));
+        std::fs::remove_file(path).unwrap();
+
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(actual, expected);
+        assert_eq!(actual.window_size(), [1024.0, 768.0]);
+        assert_eq!(actual.window_position(), Some([-1800.0, 120.0]));
+    }
+
+    #[test]
+    fn invalid_saved_window_size_uses_defaults() {
+        let settings = AppSettings {
+            window_width: f32::NAN,
+            window_height: 0.0,
+            ..AppSettings::default()
+        };
+
+        assert_eq!(settings.window_size(), [800.0, 520.0]);
+    }
+
+    #[test]
+    fn invalid_saved_window_position_is_ignored() {
+        let settings = AppSettings {
+            window_x: Some(f32::NAN),
+            window_y: Some(0.0),
+            ..AppSettings::default()
+        };
+
+        assert_eq!(settings.window_position(), None);
     }
 }
