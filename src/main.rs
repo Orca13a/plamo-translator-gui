@@ -906,7 +906,6 @@ fn run_translation(
     tx_res: &Sender<WorkerResponse>,
     cancel_translation: &AtomicBool,
 ) -> Result<Option<String>> {
-    context.clear_kv_cache();
     let chunks = split_translation_text(text);
     if chunks.len() > 1 {
         let mut translated_chunks = Vec::with_capacity(chunks.len());
@@ -1013,6 +1012,8 @@ fn run_translation_chunk(
 ) -> Result<Option<String>> {
     const CONTEXT_SIZE: u32 = 8192;
     const BATCH_SIZE: usize = 8192;
+
+    context.clear_kv_cache();
 
     let prompt = if target_language.code == "ja" {
         let form_tag = if is_polite { "polite" } else { "plain" };
