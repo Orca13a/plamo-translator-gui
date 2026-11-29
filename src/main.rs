@@ -893,27 +893,22 @@ impl eframe::App for TranslatorApp {
         egui::TopBottomPanel::bottom("action_panel")
             .exact_height(44.0)
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui
-                        .add_enabled(self.is_translating, egui::Button::new("  停止  "))
-                        .clicked()
-                    {
-                        self.stop_translation();
-                    }
-                    if ui
-                        .add_enabled(!self.is_busy, egui::Button::new("  クリア  "))
-                        .clicked()
-                    {
-                        self.input_text.clear();
-                        self.output_text.clear();
-                        self.status = "入力と訳文をクリアしました".to_owned();
-                    }
-                    let translate_btn = ui.add_enabled(
-                        !self.is_busy && self.model_loaded,
-                        egui::Button::new("  翻訳する  "),
-                    );
-                    if translate_btn.clicked() {
-                        self.start_translation();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.is_translating {
+                        if ui
+                            .add_enabled(self.is_translating, egui::Button::new("  停止  "))
+                            .clicked()
+                        {
+                            self.stop_translation();
+                        }
+                    } else {
+                        let translate_btn = ui.add_enabled(
+                            !self.is_busy && self.model_loaded,
+                            egui::Button::new("  翻訳する  "),
+                        );
+                        if translate_btn.clicked() {
+                            self.start_translation();
+                        }
                     }
                 });
             });
@@ -1018,8 +1013,25 @@ impl eframe::App for TranslatorApp {
                 let output_label = format!("{} (訳文):", self.target_language.name);
                 let hint = "原文を入力...（アプリウィンドウにテキストファイルをドロップ可）";
 
-                columns[0].label(input_label);
+                columns[0].horizontal(|ui| {
+                    ui.label(input_label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.is_busy, egui::Button::new("クリア"))
+                            .clicked()
+                        {
+                            self.input_text.clear();
+                            self.output_text.clear();
+                            self.status = "入力と訳文をクリアしました".to_owned();
+                        }
+                    });
+                });
                 let input_height = (columns[0].available_height()).max(120.0);
+                let input_rect = egui::Rect::from_min_size(
+                    columns[0].available_rect_before_wrap().min,
+                    egui::vec2(columns[0].available_width(), input_height),
+                );
+                let mut input_focused = false;
                 egui::ScrollArea::vertical()
                     .id_salt("input_scroll")
                     .show(&mut columns[0], |ui| {
@@ -1033,21 +1045,42 @@ impl eframe::App for TranslatorApp {
                                 14.0,
                                 translation_font_family(source_code),
                             ));
-                            ui.add_sized(
+                            let response = ui.add_sized(
                                 [ui.available_width(), input_height],
-                                egui::TextEdit::multiline(&mut self.input_text).hint_text(hint),
+                                egui::TextEdit::multiline(&mut self.input_text)
+                                    .hint_text(hint)
+                                    .frame(false),
                             );
+                            input_focused = response.has_focus();
                         });
                     });
+                let input_stroke_color = if input_focused {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_gray(150)
+                };
+                columns[0].painter().rect_stroke(
+                    input_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, input_stroke_color),
+                    egui::StrokeKind::Inside,
+                );
 
                 columns[1].horizontal(|ui| {
                     ui.label(output_label);
-                    if ui.small_button("コピー").clicked() && !self.output_text.is_empty() {
-                        ui.ctx().copy_text(self.output_text.clone());
-                        self.status = "クリップボードにコピーしました".to_owned();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("コピー").clicked() && !self.output_text.is_empty() {
+                            ui.ctx().copy_text(self.output_text.clone());
+                            self.status = "クリップボードにコピーしました".to_owned();
+                        }
+                    });
                 });
                 let output_height = (columns[1].available_height()).max(120.0);
+                let output_rect = egui::Rect::from_min_size(
+                    columns[1].available_rect_before_wrap().min,
+                    egui::vec2(columns[1].available_width(), output_height),
+                );
+                let mut output_focused = false;
                 egui::ScrollArea::vertical()
                     .id_salt("output_scroll")
                     .stick_to_bottom(self.is_translating)
@@ -1058,12 +1091,24 @@ impl eframe::App for TranslatorApp {
                                 14.0,
                                 translation_font_family(self.target_language.code),
                             ));
-                            ui.add_sized(
+                            let response = ui.add_sized(
                                 [ui.available_width(), output_height],
-                                egui::TextEdit::multiline(&mut output_text),
+                                egui::TextEdit::multiline(&mut output_text).frame(false),
                             );
+                            output_focused = response.has_focus();
                         });
                     });
+                let output_stroke_color = if output_focused {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_gray(150)
+                };
+                columns[1].painter().rect_stroke(
+                    output_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, output_stroke_color),
+                    egui::StrokeKind::Inside,
+                );
             });
         });
 
