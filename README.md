@@ -61,3 +61,12 @@ cargo run
 配布時には実行ファイルと`models/`ディレクトリを同じフォルダー構成で配置してください。
 
 設定は実行時のカレントフォルダーにある`setting.json`に保存されます。
+
+## ライセンス
+
+このアプリケーションのソースコードは[MIT License](LICENSE)のもとで公開しています。
+
+PLaMo 3 Translateのモデルファイルは本リポジトリのライセンスではなく、
+[PLaMo Community License](https://plamo.preferredai.jp/info/plamo-community-license-ja)の対象です。
+個人・趣味・非商用利用は無償ですが、商用利用には利用者または関係会社の直近事業年度の収入・売上の制限や事前登録などの条件があります。
+モデルの配布・利用時はPLaMo Community Licenseの最新の条項を確認してください。
