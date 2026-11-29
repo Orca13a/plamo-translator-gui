@@ -1187,22 +1187,57 @@ fn translation_font_family(language_code: &str) -> egui::FontFamily {
 }
 
 fn detect_language(text: &str) -> TranslationLanguage {
-    if text
-        .chars()
-        .any(|ch| ('\u{3040}' <= ch && ch <= '\u{30ff}') || ('\u{31f0}' <= ch && ch <= '\u{31ff}'))
-    {
-        return find_language("ja");
-    }
-    if text.chars().any(|ch| '\u{ac00}' <= ch && ch <= '\u{d7a3}') {
-        return find_language("ko");
-    }
-    if text.chars().any(|ch| '\u{0400}' <= ch && ch <= '\u{04ff}') {
-        return find_language("ru");
-    }
-    if text.chars().any(|ch| '\u{4e00}' <= ch && ch <= '\u{9fff}') {
-        return find_language("zh-hans");
-    }
-    find_language("en")
+    let code = match whatlang::detect(text).map(|info| info.lang()) {
+        Some(whatlang::Lang::Jpn) => "ja",
+        Some(whatlang::Lang::Eng) => "en",
+        Some(whatlang::Lang::Cmn) => "zh-hans",
+        Some(whatlang::Lang::Kor) => "ko",
+        Some(whatlang::Lang::Ara) => "ar",
+        Some(whatlang::Lang::Aze) => "az",
+        Some(whatlang::Lang::Bel) => "be",
+        Some(whatlang::Lang::Bul) => "bg",
+        Some(whatlang::Lang::Ben) => "bn",
+        Some(whatlang::Lang::Cat) => "ca",
+        Some(whatlang::Lang::Deu) => "de",
+        Some(whatlang::Lang::Spa) => "es",
+        Some(whatlang::Lang::Est) => "et",
+        Some(whatlang::Lang::Pes) => "fa",
+        Some(whatlang::Lang::Fra) => "fr",
+        Some(whatlang::Lang::Guj) => "gu",
+        Some(whatlang::Lang::Heb) => "he",
+        Some(whatlang::Lang::Hin) => "hi",
+        Some(whatlang::Lang::Hrv) => "hr",
+        Some(whatlang::Lang::Hun) => "hu",
+        Some(whatlang::Lang::Hye) => "hy",
+        Some(whatlang::Lang::Ind) => "id",
+        Some(whatlang::Lang::Ita) => "it",
+        Some(whatlang::Lang::Jav) => "jv",
+        Some(whatlang::Lang::Kat) => "ka",
+        Some(whatlang::Lang::Khm) => "km",
+        Some(whatlang::Lang::Lit) => "lt",
+        Some(whatlang::Lang::Lav) => "lv",
+        Some(whatlang::Lang::Mal) => "ml",
+        Some(whatlang::Lang::Mar) => "mr",
+        Some(whatlang::Lang::Mya) => "my",
+        Some(whatlang::Lang::Nep) => "ne",
+        Some(whatlang::Lang::Nld) => "nl",
+        Some(whatlang::Lang::Pan) => "pa",
+        Some(whatlang::Lang::Pol) => "pl",
+        Some(whatlang::Lang::Rus) => "ru",
+        Some(whatlang::Lang::Sin) => "si",
+        Some(whatlang::Lang::Slk) => "sk",
+        Some(whatlang::Lang::Slv) => "sl",
+        Some(whatlang::Lang::Srp) => "sr",
+        Some(whatlang::Lang::Tam) => "ta",
+        Some(whatlang::Lang::Tel) => "te",
+        Some(whatlang::Lang::Tha) => "th",
+        Some(whatlang::Lang::Tgl) => "tl",
+        Some(whatlang::Lang::Urd) => "ur",
+        Some(whatlang::Lang::Uzb) => "uz",
+        Some(whatlang::Lang::Vie) => "vi",
+        _ => "en",
+    };
+    find_language(code)
 }
 
 fn find_language(code: &'static str) -> TranslationLanguage {
@@ -1658,6 +1693,16 @@ mod tests {
         };
 
         assert_eq!(settings.window_position(), None);
+    }
+
+    #[test]
+    fn detects_source_language_with_whatlang() {
+        assert_eq!(detect_language("これは日本語の文章です。").code, "ja");
+        assert_eq!(detect_language("This is an English sentence.").code, "en");
+        assert_eq!(detect_language("这是一个中文句子。").code, "zh-hans");
+        assert_eq!(detect_language("이것은 한국어 문장입니다.").code, "ko");
+        assert_eq!(detect_language("Это русское предложение.").code, "ru");
+        assert_eq!(detect_language("").code, "en");
     }
 
     #[test]
