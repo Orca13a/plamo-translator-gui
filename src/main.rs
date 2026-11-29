@@ -813,10 +813,7 @@ impl eframe::App for TranslatorApp {
                     self.is_busy = false;
                     self.is_translating = false;
                     self.model_loaded = true;
-                    self.status = format!(
-                        "準備完了: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+                    self.status = format!("準備完了: {}", model_display_name(&path));
                     if let Some(error) = &self.settings_error {
                         self.status.push_str(&format!(" / {error}"));
                     }
@@ -825,10 +822,7 @@ impl eframe::App for TranslatorApp {
                     self.is_busy = false;
                     self.is_translating = false;
                     self.model_loaded = false;
-                    self.status = format!(
-                        "モデル読込失敗 ({}): {err}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+                    self.status = format!("モデル読込失敗 ({}): {err}", model_display_name(&path));
                 }
                 WorkerResponse::TranslationChunk {
                     text,
@@ -887,7 +881,31 @@ impl eframe::App for TranslatorApp {
                 } else {
                     self.status.clone()
                 };
-                ui.label(format!("ステータス: {status}"));
+                ui.horizontal(|ui| {
+                    ui.label(format!("ステータス: {status}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let selected_text = self
+                            .selected_model
+                            .and_then(|index| self.models.get(index))
+                            .map(|path| model_display_name(path))
+                            .unwrap_or_else(|| "モデルがありません".to_owned());
+                        let mut selected_model = self.selected_model;
+                        ui.add_enabled_ui(!self.is_busy, |ui| {
+                            egui::ComboBox::from_id_salt("model_selector")
+                                .selected_text(selected_text)
+                                .show_ui(ui, |ui| {
+                                    for (index, path) in self.models.iter().enumerate() {
+                                        let name = model_display_name(path);
+                                        ui.selectable_value(&mut selected_model, Some(index), name);
+                                    }
+                                });
+                        });
+                        ui.label("翻訳モデル:");
+                        if let Some(index) = selected_model {
+                            self.select_model(index);
+                        }
+                    });
+                });
             });
 
         egui::TopBottomPanel::bottom("action_panel")
@@ -914,30 +932,6 @@ impl eframe::App for TranslatorApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("翻訳モデル:");
-                let selected_text = self
-                    .selected_model
-                    .and_then(|index| self.models.get(index))
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "モデルがありません".to_owned());
-                let mut selected_model = self.selected_model;
-                ui.add_enabled_ui(!self.is_busy, |ui| {
-                    egui::ComboBox::from_id_salt("model_selector")
-                        .selected_text(selected_text)
-                        .show_ui(ui, |ui| {
-                            for (index, path) in self.models.iter().enumerate() {
-                                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                ui.selectable_value(&mut selected_model, Some(index), name);
-                            }
-                        });
-                });
-                if let Some(index) = selected_model {
-                    self.select_model(index);
-                }
-            });
-
             // 翻訳オプション
             ui.horizontal(|ui| {
                 ui.label("入力:");
@@ -1293,18 +1287,46 @@ fn discover_models() -> Result<Vec<PathBuf>> {
             .is_file()
         {
             let path = entry.path();
-            if path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(|extension| extension.eq_ignore_ascii_case("gguf"))
-                .unwrap_or(false)
-            {
+            if model_parts(&path).is_some() {
                 models.push(path);
             }
         }
     }
     models.sort();
     Ok(models)
+}
+
+fn model_parts(path: &Path) -> Option<(&str, &str)> {
+    let file_name = path.file_name()?.to_str()?;
+    let stem = file_name.get(..file_name.len().checked_sub(5)?)?;
+    if !file_name[file_name.len().checked_sub(5)?..].eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let rest = stem.strip_prefix("plamo-3-translate-")?;
+    let (size, quantization) = rest.split_once('-')?;
+    let numeric_size = &size[..size.len().checked_sub(1)?];
+    if !size.ends_with('b')
+        || numeric_size.is_empty()
+        || !numeric_size
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        || numeric_size.parse::<f32>().is_err()
+        || quantization.is_empty()
+    {
+        return None;
+    }
+    Some((size, quantization))
+}
+
+fn model_display_name(path: &Path) -> String {
+    model_parts(path)
+        .map(|(size, quantization)| format!("{size}:{quantization}"))
+        .unwrap_or_else(|| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
 // PFML3プロンプトによる翻訳実行処理
@@ -1628,5 +1650,20 @@ mod tests {
     #[test]
     fn rejects_binary_control_characters() {
         assert!(decode_text_bytes(b"hello\0world").is_err());
+    }
+
+    #[test]
+    fn accepts_only_plamo_translation_model_names() {
+        assert_eq!(
+            model_display_name(Path::new("models/plamo-3-translate-0.8b-Q4_K_M.gguf")),
+            "0.8b:Q4_K_M"
+        );
+        assert_eq!(
+            model_display_name(Path::new("models/plamo-3-translate-3b-F16.gguf")),
+            "3b:F16"
+        );
+        assert!(model_parts(Path::new("models/dummy.gguf")).is_none());
+        assert!(model_parts(Path::new("models/plamo-3-chat-0.8b-Q4_K_M.gguf")).is_none());
+        assert!(model_parts(Path::new("models/plamo-3-translate-large-Q4_K_M.gguf")).is_none());
     }
 }
