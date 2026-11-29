@@ -117,7 +117,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(settings.window_size())
         .with_min_inner_size([560.0, 300.0])
-        .with_title("PLaMo 3 Translate - CPU Local");
+        .with_title("PLaMo 3 Translate - GUI");
     if let Some(position) = settings.window_position() {
         viewport = viewport.with_position(position);
     }
@@ -814,7 +814,7 @@ impl eframe::App for TranslatorApp {
                     self.is_translating = false;
                     self.model_loaded = true;
                     self.status = format!(
-                        "準備完了: {} (CPUモード)",
+                        "準備完了: {}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
                     if let Some(error) = &self.settings_error {
