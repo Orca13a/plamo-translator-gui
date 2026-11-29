@@ -104,6 +104,7 @@ enum WorkerResponse {
     ModelLoaded(PathBuf),
     ModelLoadError(PathBuf, String),
     TranslationChunk { text: String, generated_tokens: u64 },
+    TranslationChunkStarted(usize),
     TranslationProgress(usize),
     Translated(String),
     TranslationCancelled,
@@ -372,6 +373,8 @@ struct TranslatorApp {
     generated_tokens: u64,
     processed_chars: usize,
     total_chars: usize,
+    source_scroll_chars: usize,
+    source_scroll_pending: bool,
     settings: AppSettings,
     settings_path: Option<PathBuf>,
     settings_error: Option<String>,
@@ -547,6 +550,8 @@ impl TranslatorApp {
             generated_tokens: 0,
             processed_chars: 0,
             total_chars: 0,
+            source_scroll_chars: 0,
+            source_scroll_pending: false,
             settings,
             settings_path,
             settings_error,
@@ -718,6 +723,8 @@ impl TranslatorApp {
         self.generated_tokens = 0;
         self.processed_chars = 0;
         self.total_chars = self.input_text.chars().count();
+        self.source_scroll_chars = 0;
+        self.source_scroll_pending = true;
         self.status = "翻訳中...".to_owned();
         if self
             .tx_req
@@ -831,6 +838,12 @@ impl eframe::App for TranslatorApp {
                     if self.is_translating {
                         self.output_text.push_str(&text);
                         self.generated_tokens += generated_tokens;
+                    }
+                }
+                WorkerResponse::TranslationChunkStarted(source_chars) => {
+                    if self.is_translating {
+                        self.source_scroll_chars = source_chars.min(self.total_chars);
+                        self.source_scroll_pending = true;
                     }
                 }
                 WorkerResponse::TranslationProgress(processed_chars) => {
@@ -1025,28 +1038,49 @@ impl eframe::App for TranslatorApp {
                     egui::vec2(columns[0].available_width(), input_height),
                 );
                 let mut input_focused = false;
-                egui::ScrollArea::vertical()
-                    .id_salt("input_scroll")
-                    .show(&mut columns[0], |ui| {
-                        let source_code = if self.source_language == AUTO_LANGUAGE {
-                            detect_language(&self.input_text).code
-                        } else {
-                            self.source_language.code
-                        };
-                        ui.scope(|ui| {
-                            ui.style_mut().override_font_id = Some(egui::FontId::new(
-                                14.0,
-                                translation_font_family(source_code),
-                            ));
-                            let response = ui.add_sized(
-                                [ui.available_width(), input_height],
-                                egui::TextEdit::multiline(&mut self.input_text)
-                                    .hint_text(hint)
-                                    .frame(false),
-                            );
-                            input_focused = response.has_focus();
-                        });
+                let source_scroll_chars = self.source_scroll_chars;
+                let source_scroll_pending = self.source_scroll_pending;
+                let mut input_scroll_area = egui::ScrollArea::vertical().id_salt("input_scroll");
+                if source_scroll_pending && self.is_translating {
+                    let source_code = if self.source_language == AUTO_LANGUAGE {
+                        detect_language(&self.input_text).code
+                    } else {
+                        self.source_language.code
+                    };
+                    let prefix_byte = char_boundary_at(&self.input_text, source_scroll_chars);
+                    let prefix = self.input_text[..prefix_byte].to_owned();
+                    let galley = columns[0].painter().layout(
+                        prefix,
+                        egui::FontId::new(14.0, translation_font_family(source_code)),
+                        egui::Color32::WHITE,
+                        columns[0].available_width(),
+                    );
+                    let desired_offset = (galley.size().y - input_height * 0.25).max(0.0);
+                    input_scroll_area = input_scroll_area.vertical_scroll_offset(desired_offset);
+                }
+                input_scroll_area.show(&mut columns[0], |ui| {
+                    let source_code = if self.source_language == AUTO_LANGUAGE {
+                        detect_language(&self.input_text).code
+                    } else {
+                        self.source_language.code
+                    };
+                    ui.scope(|ui| {
+                        ui.style_mut().override_font_id = Some(egui::FontId::new(
+                            14.0,
+                            translation_font_family(source_code),
+                        ));
+                        let response = ui.add_sized(
+                            [ui.available_width(), input_height],
+                            egui::TextEdit::multiline(&mut self.input_text)
+                                .hint_text(hint)
+                                .frame(false),
+                        );
+                        input_focused = response.has_focus();
                     });
+                });
+                if source_scroll_pending {
+                    self.source_scroll_pending = false;
+                }
                 let input_stroke_color = if input_focused {
                     egui::Color32::WHITE
                 } else {
@@ -1344,10 +1378,21 @@ fn run_translation(
         let mut translated_chunks = Vec::with_capacity(chunks.len());
         let total_chars = text.chars().count();
         let mut processed_chars: usize = 0;
+        let mut search_offset: usize = text.len().saturating_sub(text.trim_start().len());
         for chunk in chunks {
             if cancel_translation.load(Ordering::SeqCst) {
                 return Ok(None);
             }
+
+            let leading_chars = if let Some(relative_offset) = text[search_offset..].find(&chunk) {
+                let chunk_byte_offset = search_offset + relative_offset;
+                search_offset = chunk_byte_offset + chunk.len();
+                text[..chunk_byte_offset].chars().count()
+            } else {
+                processed_chars
+            };
+            let leading_chars = leading_chars.min(total_chars);
+            let _ = tx_res.send(WorkerResponse::TranslationChunkStarted(leading_chars));
 
             match run_translation_chunk(
                 model,
