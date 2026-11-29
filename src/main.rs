@@ -995,14 +995,13 @@ impl eframe::App for TranslatorApp {
                     ui.radio_value(&mut self.is_polite, true, "敬体");
                     ui.radio_value(&mut self.is_polite, false, "常体");
                 }
-            });
-
-            ui.horizontal(|ui| {
-                let response = ui.checkbox(&mut self.clipboard_monitoring, "クリップボード監視");
-                if response.changed() {
-                    self.set_clipboard_monitoring(self.clipboard_monitoring);
-                }
-                ui.label("コピーしたテキストを入力して自動翻訳");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let response =
+                        ui.checkbox(&mut self.clipboard_monitoring, "クリップボード監視");
+                    if response.changed() {
+                        self.set_clipboard_monitoring(self.clipboard_monitoring);
+                    }
+                });
             });
 
             ui.add_space(8.0);
