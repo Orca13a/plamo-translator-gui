@@ -349,6 +349,73 @@ fn setup_language_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// スクロールバーの空白部分クリックを「1画面分スクロール」にするための状態
+#[derive(Default)]
+struct PageScrollState {
+    /// 次フレームで適用するオフセット
+    pending: Option<f32>,
+}
+
+impl PageScrollState {
+    /// ScrollArea表示前に呼ぶ。Some なら vertical_scroll_offset に指定する
+    fn begin(&mut self) -> Option<f32> {
+        self.pending.take()
+    }
+
+    /// ScrollArea表示後に呼ぶ。スクロールバーの空白部分に透明な領域を重ね、
+    /// クリックをeguiのスクロールバーに渡さずにページ送りする
+    fn end<R>(
+        &mut self,
+        ui: &egui::Ui,
+        outer_rect: egui::Rect,
+        output: &egui::scroll_area::ScrollAreaOutput<R>,
+    ) {
+        let viewport = output.inner_rect;
+        let height = viewport.height();
+        let content_height = output.content_size.y;
+        if content_height <= height || height <= 0.0 {
+            return;
+        }
+
+        let scroll = &ui.spacing().scroll;
+        let x_max = outer_rect.right() - scroll.bar_outer_margin;
+        let x_min = x_max - scroll.bar_width - scroll.bar_inner_margin;
+
+        let offset = output.state.offset.y;
+        let max_offset = content_height - height;
+        let handle_len = (height / content_height * height)
+            .max(scroll.handle_min_length)
+            .min(height);
+        let fraction = (offset / max_offset).clamp(0.0, 1.0);
+        let handle_top = viewport.top() + fraction * (height - handle_len);
+        let handle_bottom = handle_top + handle_len;
+
+        let above = egui::Rect::from_min_max(
+            egui::pos2(x_min, viewport.top()),
+            egui::pos2(x_max, handle_top),
+        );
+        let below = egui::Rect::from_min_max(
+            egui::pos2(x_min, handle_bottom),
+            egui::pos2(x_max, viewport.bottom()),
+        );
+
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        for (rect, direction, salt) in [
+            (above, -1.0_f32, "page_up"),
+            (below, 1.0_f32, "page_down"),
+        ] {
+            if rect.height() <= 0.0 {
+                continue;
+            }
+            let response = ui.interact(rect, output.id.with(salt), egui::Sense::click_and_drag());
+            if pressed && response.is_pointer_button_down_on() {
+                self.pending = Some((offset + direction * height).clamp(0.0, max_offset));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
 struct TranslatorApp {
     input_text: String,
     output_text: String,
@@ -375,6 +442,8 @@ struct TranslatorApp {
     total_chars: usize,
     source_scroll_chars: usize,
     source_scroll_pending: bool,
+    input_page_scroll: PageScrollState,
+    output_page_scroll: PageScrollState,
     settings: AppSettings,
     settings_path: Option<PathBuf>,
     settings_error: Option<String>,
@@ -552,6 +621,8 @@ impl TranslatorApp {
             total_chars: 0,
             source_scroll_chars: 0,
             source_scroll_pending: false,
+            input_page_scroll: PageScrollState::default(),
+            output_page_scroll: PageScrollState::default(),
             settings,
             settings_path,
             settings_error,
@@ -1040,7 +1111,11 @@ impl eframe::App for TranslatorApp {
                 let mut input_focused = false;
                 let source_scroll_chars = self.source_scroll_chars;
                 let source_scroll_pending = self.source_scroll_pending;
-                let mut input_scroll_area = egui::ScrollArea::vertical().id_salt("input_scroll");
+                let input_outer_rect = columns[0].available_rect_before_wrap();
+                let input_page_target =
+                    self.input_page_scroll.begin();
+                let mut input_scroll_area = egui::ScrollArea::vertical()
+                    .id_salt("input_scroll");
                 if source_scroll_pending && self.is_translating {
                     let source_code = if self.source_language == AUTO_LANGUAGE {
                         detect_language(&self.input_text).code
@@ -1058,7 +1133,10 @@ impl eframe::App for TranslatorApp {
                     let desired_offset = (galley.size().y - input_height * 0.25).max(0.0);
                     input_scroll_area = input_scroll_area.vertical_scroll_offset(desired_offset);
                 }
-                input_scroll_area.show(&mut columns[0], |ui| {
+                if let Some(target) = input_page_target {
+                    input_scroll_area = input_scroll_area.vertical_scroll_offset(target);
+                }
+                let input_output = input_scroll_area.show(&mut columns[0], |ui| {
                     let source_code = if self.source_language == AUTO_LANGUAGE {
                         detect_language(&self.input_text).code
                     } else {
@@ -1078,6 +1156,8 @@ impl eframe::App for TranslatorApp {
                         input_focused = response.has_focus();
                     });
                 });
+                self.input_page_scroll
+                    .end(&columns[0], input_outer_rect, &input_output);
                 if source_scroll_pending {
                     self.source_scroll_pending = false;
                 }
@@ -1108,10 +1188,16 @@ impl eframe::App for TranslatorApp {
                     egui::vec2(columns[1].available_width(), output_height),
                 );
                 let mut output_focused = false;
-                egui::ScrollArea::vertical()
+                let output_outer_rect = columns[1].available_rect_before_wrap();
+                let output_page_target =
+                    self.output_page_scroll.begin();
+                let mut output_scroll_area = egui::ScrollArea::vertical()
                     .id_salt("output_scroll")
-                    .stick_to_bottom(self.is_translating)
-                    .show(&mut columns[1], |ui| {
+                    .stick_to_bottom(self.is_translating && output_page_target.is_none());
+                if let Some(target) = output_page_target {
+                    output_scroll_area = output_scroll_area.vertical_scroll_offset(target);
+                }
+                let output_scroll_output = output_scroll_area.show(&mut columns[1], |ui| {
                         let mut output_text = self.output_text.as_str();
                         ui.scope(|ui| {
                             ui.style_mut().override_font_id = Some(egui::FontId::new(
@@ -1125,6 +1211,8 @@ impl eframe::App for TranslatorApp {
                             output_focused = response.has_focus();
                         });
                     });
+                self.output_page_scroll
+                    .end(&columns[1], output_outer_rect, &output_scroll_output);
                 let output_stroke_color = if output_focused {
                     egui::Color32::WHITE
                 } else {
