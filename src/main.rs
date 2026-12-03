@@ -349,6 +349,9 @@ fn setup_language_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// 原文・訳文ウインドウの枠線と内容（文字・スクロールバー）の間の余白
+const FRAME_MARGIN: i8 = 4;
+
 /// スクロールバーの空白部分クリックを「1画面分スクロール」にするための状態
 #[derive(Default)]
 struct PageScrollState {
@@ -400,10 +403,8 @@ impl PageScrollState {
         );
 
         let pressed = ui.input(|i| i.pointer.primary_pressed());
-        for (rect, direction, salt) in [
-            (above, -1.0_f32, "page_up"),
-            (below, 1.0_f32, "page_down"),
-        ] {
+        for (rect, direction, salt) in [(above, -1.0_f32, "page_up"), (below, 1.0_f32, "page_down")]
+        {
             if rect.height() <= 0.0 {
                 continue;
             }
@@ -1103,61 +1104,64 @@ impl eframe::App for TranslatorApp {
                         }
                     });
                 });
-                let input_height = (columns[0].available_height()).max(120.0);
-                let input_rect = egui::Rect::from_min_size(
-                    columns[0].available_rect_before_wrap().min,
-                    egui::vec2(columns[0].available_width(), input_height),
-                );
                 let mut input_focused = false;
                 let source_scroll_chars = self.source_scroll_chars;
                 let source_scroll_pending = self.source_scroll_pending;
-                let input_outer_rect = columns[0].available_rect_before_wrap();
-                let input_page_target =
-                    self.input_page_scroll.begin();
-                let mut input_scroll_area = egui::ScrollArea::vertical()
-                    .id_salt("input_scroll");
-                if source_scroll_pending && self.is_translating {
-                    let source_code = if self.source_language == AUTO_LANGUAGE {
-                        detect_language(&self.input_text).code
-                    } else {
-                        self.source_language.code
-                    };
-                    let prefix_byte = char_boundary_at(&self.input_text, source_scroll_chars);
-                    let prefix = self.input_text[..prefix_byte].to_owned();
-                    let galley = columns[0].painter().layout(
-                        prefix,
-                        egui::FontId::new(14.0, translation_font_family(source_code)),
-                        egui::Color32::WHITE,
-                        columns[0].available_width(),
-                    );
-                    let desired_offset = (galley.size().y - input_height * 0.25).max(0.0);
-                    input_scroll_area = input_scroll_area.vertical_scroll_offset(desired_offset);
-                }
-                if let Some(target) = input_page_target {
-                    input_scroll_area = input_scroll_area.vertical_scroll_offset(target);
-                }
-                let input_output = input_scroll_area.show(&mut columns[0], |ui| {
-                    let source_code = if self.source_language == AUTO_LANGUAGE {
-                        detect_language(&self.input_text).code
-                    } else {
-                        self.source_language.code
-                    };
-                    ui.scope(|ui| {
-                        ui.style_mut().override_font_id = Some(egui::FontId::new(
-                            14.0,
-                            translation_font_family(source_code),
-                        ));
-                        let response = ui.add_sized(
-                            [ui.available_width(), input_height],
-                            egui::TextEdit::multiline(&mut self.input_text)
-                                .hint_text(hint)
-                                .frame(false),
-                        );
-                        input_focused = response.has_focus();
+                // 枠の内側に余白を取り、その中にScrollAreaを配置する
+                let input_frame = egui::Frame::NONE
+                    .inner_margin(egui::Margin::same(FRAME_MARGIN))
+                    .show(&mut columns[0], |ui| {
+                        let input_height = ui.available_height().max(120.0);
+                        let input_outer_rect = ui.available_rect_before_wrap();
+                        let input_page_target = self.input_page_scroll.begin();
+                        let mut input_scroll_area = egui::ScrollArea::vertical()
+                            .id_salt("input_scroll")
+                            .auto_shrink([false, false]);
+                        if source_scroll_pending && self.is_translating {
+                            let source_code = if self.source_language == AUTO_LANGUAGE {
+                                detect_language(&self.input_text).code
+                            } else {
+                                self.source_language.code
+                            };
+                            let prefix_byte =
+                                char_boundary_at(&self.input_text, source_scroll_chars);
+                            let prefix = self.input_text[..prefix_byte].to_owned();
+                            let galley = ui.painter().layout(
+                                prefix,
+                                egui::FontId::new(14.0, translation_font_family(source_code)),
+                                egui::Color32::WHITE,
+                                ui.available_width(),
+                            );
+                            let desired_offset = (galley.size().y - input_height * 0.25).max(0.0);
+                            input_scroll_area =
+                                input_scroll_area.vertical_scroll_offset(desired_offset);
+                        }
+                        if let Some(target) = input_page_target {
+                            input_scroll_area = input_scroll_area.vertical_scroll_offset(target);
+                        }
+                        let input_output = input_scroll_area.show(ui, |ui| {
+                            let source_code = if self.source_language == AUTO_LANGUAGE {
+                                detect_language(&self.input_text).code
+                            } else {
+                                self.source_language.code
+                            };
+                            ui.scope(|ui| {
+                                ui.style_mut().override_font_id = Some(egui::FontId::new(
+                                    14.0,
+                                    translation_font_family(source_code),
+                                ));
+                                let response = ui.add_sized(
+                                    [ui.available_width(), input_height],
+                                    egui::TextEdit::multiline(&mut self.input_text)
+                                        .hint_text(hint)
+                                        .frame(false),
+                                );
+                                input_focused = response.has_focus();
+                            });
+                        });
+                        self.input_page_scroll
+                            .end(ui, input_outer_rect, &input_output);
                     });
-                });
-                self.input_page_scroll
-                    .end(&columns[0], input_outer_rect, &input_output);
                 if source_scroll_pending {
                     self.source_scroll_pending = false;
                 }
@@ -1167,7 +1171,7 @@ impl eframe::App for TranslatorApp {
                     egui::Color32::from_gray(150)
                 };
                 columns[0].painter().rect_stroke(
-                    input_rect,
+                    input_frame.response.rect,
                     0.0,
                     egui::Stroke::new(1.0_f32, input_stroke_color),
                     egui::StrokeKind::Inside,
@@ -1182,44 +1186,44 @@ impl eframe::App for TranslatorApp {
                         }
                     });
                 });
-                let output_height = (columns[1].available_height()).max(120.0);
-                let output_rect = egui::Rect::from_min_size(
-                    columns[1].available_rect_before_wrap().min,
-                    egui::vec2(columns[1].available_width(), output_height),
-                );
                 let mut output_focused = false;
-                let output_outer_rect = columns[1].available_rect_before_wrap();
-                let output_page_target =
-                    self.output_page_scroll.begin();
-                let mut output_scroll_area = egui::ScrollArea::vertical()
-                    .id_salt("output_scroll")
-                    .stick_to_bottom(self.is_translating && output_page_target.is_none());
-                if let Some(target) = output_page_target {
-                    output_scroll_area = output_scroll_area.vertical_scroll_offset(target);
-                }
-                let output_scroll_output = output_scroll_area.show(&mut columns[1], |ui| {
-                        let mut output_text = self.output_text.as_str();
-                        ui.scope(|ui| {
-                            ui.style_mut().override_font_id = Some(egui::FontId::new(
-                                14.0,
-                                translation_font_family(self.target_language.code),
-                            ));
-                            let response = ui.add_sized(
-                                [ui.available_width(), output_height],
-                                egui::TextEdit::multiline(&mut output_text).frame(false),
-                            );
-                            output_focused = response.has_focus();
+                let output_frame = egui::Frame::NONE
+                    .inner_margin(egui::Margin::same(FRAME_MARGIN))
+                    .show(&mut columns[1], |ui| {
+                        let output_height = ui.available_height().max(120.0);
+                        let output_outer_rect = ui.available_rect_before_wrap();
+                        let output_page_target = self.output_page_scroll.begin();
+                        let mut output_scroll_area = egui::ScrollArea::vertical()
+                            .id_salt("output_scroll")
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(self.is_translating && output_page_target.is_none());
+                        if let Some(target) = output_page_target {
+                            output_scroll_area = output_scroll_area.vertical_scroll_offset(target);
+                        }
+                        let output_scroll_output = output_scroll_area.show(ui, |ui| {
+                            let mut output_text = self.output_text.as_str();
+                            ui.scope(|ui| {
+                                ui.style_mut().override_font_id = Some(egui::FontId::new(
+                                    14.0,
+                                    translation_font_family(self.target_language.code),
+                                ));
+                                let response = ui.add_sized(
+                                    [ui.available_width(), output_height],
+                                    egui::TextEdit::multiline(&mut output_text).frame(false),
+                                );
+                                output_focused = response.has_focus();
+                            });
                         });
+                        self.output_page_scroll
+                            .end(ui, output_outer_rect, &output_scroll_output);
                     });
-                self.output_page_scroll
-                    .end(&columns[1], output_outer_rect, &output_scroll_output);
                 let output_stroke_color = if output_focused {
                     egui::Color32::WHITE
                 } else {
                     egui::Color32::from_gray(150)
                 };
                 columns[1].painter().rect_stroke(
-                    output_rect,
+                    output_frame.response.rect,
                     0.0,
                     egui::Stroke::new(1.0_f32, output_stroke_color),
                     egui::StrokeKind::Inside,
