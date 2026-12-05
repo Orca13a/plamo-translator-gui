@@ -1005,6 +1005,7 @@ impl eframe::App for TranslatorApp {
 
         egui::TopBottomPanel::bottom("status_panel")
             .exact_height(28.0)
+            .show_separator_line(false)
             .show(ctx, |ui| {
                 let status = if self.is_translating {
                     let elapsed_seconds = self
@@ -1050,6 +1051,7 @@ impl eframe::App for TranslatorApp {
 
         egui::TopBottomPanel::bottom("action_panel")
             .exact_height(44.0)
+            .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.is_translating {
