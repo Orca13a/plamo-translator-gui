@@ -122,6 +122,9 @@ fn main() -> eframe::Result<()> {
     if let Some(position) = settings.window_position() {
         viewport = viewport.with_position(position);
     }
+    if settings.always_on_top {
+        viewport = viewport.with_always_on_top();
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -148,6 +151,7 @@ struct AppSettings {
     source_language: String,
     target_language: String,
     is_polite: bool,
+    always_on_top: bool,
     window_width: f32,
     window_height: f32,
     window_x: Option<f32>,
@@ -161,6 +165,7 @@ impl Default for AppSettings {
             source_language: AUTO_LANGUAGE.code.to_owned(),
             target_language: LANGUAGES[0].code.to_owned(),
             is_polite: true,
+            always_on_top: false,
             window_width: 800.0,
             window_height: 520.0,
             window_x: None,
@@ -479,6 +484,7 @@ struct TranslatorApp {
     rx_res: Receiver<WorkerResponse>,
     model_loaded: bool,
     cancel_translation: Arc<AtomicBool>,
+    always_on_top: bool,
     clipboard_monitoring: bool,
     clipboard: Option<Clipboard>,
     last_clipboard_text: Option<String>,
@@ -658,6 +664,7 @@ impl TranslatorApp {
             rx_res,
             model_loaded: false,
             cancel_translation,
+            always_on_top: settings.always_on_top,
             clipboard_monitoring: false,
             clipboard: None,
             last_clipboard_text: None,
@@ -703,6 +710,7 @@ impl TranslatorApp {
         settings.source_language = self.source_language.code.to_owned();
         settings.target_language = self.target_language.code.to_owned();
         settings.is_polite = self.is_polite;
+        settings.always_on_top = self.always_on_top;
         if let Some(size) = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.size())) {
             if size.x.is_finite() && size.y.is_finite() && size.x >= 100.0 && size.y >= 100.0 {
                 settings.window_width = size.x;
@@ -1126,6 +1134,16 @@ impl eframe::App for TranslatorApp {
                         ui.checkbox(&mut self.clipboard_monitoring, "クリップボード監視");
                     if response.changed() {
                         self.set_clipboard_monitoring(self.clipboard_monitoring);
+                    }
+                    let response = ui.checkbox(&mut self.always_on_top, "前面表示");
+                    if response.changed() {
+                        let level = if self.always_on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        };
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
                     }
                 });
             });
@@ -1821,6 +1839,7 @@ mod tests {
             source_language: "en".to_owned(),
             target_language: "ja".to_owned(),
             is_polite: false,
+            always_on_top: true,
             window_width: 1024.0,
             window_height: 768.0,
             window_x: Some(-1800.0),
@@ -1835,6 +1854,13 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(actual.window_size(), [1024.0, 768.0]);
         assert_eq!(actual.window_position(), Some([-1800.0, 120.0]));
+    }
+
+    #[test]
+    fn missing_always_on_top_setting_defaults_to_disabled() {
+        let settings: AppSettings = serde_json::from_str(r#"{"is_polite":false}"#).unwrap();
+
+        assert!(!settings.always_on_top);
     }
 
     #[test]
